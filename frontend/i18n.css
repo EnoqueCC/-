@@ -1,0 +1,15 @@
+.language-select {
+  min-width: 148px;
+  height: 34px;
+  padding: 0 28px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #fff;
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+}
+
+@media (max-width: 720px) {
+  .language-select { min-width: 118px; }
+}

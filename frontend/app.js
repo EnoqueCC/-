@@ -17,7 +17,8 @@ const statusLabel = {
 };
 
 function esc(value){return String(value??"").replace(/[&<>'"]/g,char=>({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[char]));}
-function showToast(message,type=""){clearTimeout(toastTimer);const toast=$("#toast");toast.textContent=message;toast.className=`toast show ${type}`;toastTimer=setTimeout(()=>toast.className="toast",3200);}
+function showToast(message,type=""){clearTimeout(toastTimer);const toast=$("#toast");toast.textContent=i18n.translate(message);toast.className=`toast show ${type}`;toastTimer=setTimeout(()=>toast.className="toast",3200);}
+const nativeConfirm=window.confirm.bind(window);window.confirm=message=>nativeConfirm(i18n.translate(message));
 function formatDuration(seconds){const total=Math.max(0,Number(seconds)||0),h=Math.floor(total/3600),m=Math.floor(total%3600/60),s=Math.floor(total%60);return h?`${h}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`:`${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`;}
 function statusClass(device){if(device.connectorStatus==="Faulted")return "faulted";if(device.connectorStatus==="Charging")return "charging";if(["connecting","reconnecting"].includes(device.connection))return "connecting";if(device.connected)return "online";return "offline";}
 
@@ -34,7 +35,7 @@ function setTemplates(data){
   deviceTemplates.clear();vehicleTemplates.clear();
   (data.deviceTemplates||[]).forEach(item=>deviceTemplates.set(item.id,item));
   (data.vehicleTemplates||[]).forEach(item=>vehicleTemplates.set(item.id,item));
-  renderTemplateControls();renderTemplateLibrary();
+  renderTemplateControls();renderTemplateLibrary();i18n.localize(document);
 }
 function fillTemplateSelect(select,items,label){
   if(!select)return;const current=select.value;
@@ -78,7 +79,7 @@ function render(){
   $("#chargingCount").textContent=all.filter(item=>item.connectorStatus==="Charging").length;$("#faultCount").textContent=all.filter(item=>item.connectorStatus==="Faulted").length;
   $("#resultCount").textContent=`${items.length} 台设备`;$("#emptyState").classList.toggle("hidden",items.length>0);
   $("#deviceGrid").innerHTML=items.map(cardTemplate).join("");
-  $("#selectedCount").textContent=selected.size;$("#batchBar").classList.toggle("visible",selected.size>0);$("#deselectVisibleBtn").disabled=!visibleIds.some(id=>selected.has(id));
+  $("#selectedCount").textContent=selected.size;$("#batchBar").classList.toggle("visible",selected.size>0);$("#deselectVisibleBtn").disabled=!visibleIds.some(id=>selected.has(id));i18n.localize(document);
 }
 
 function cardTemplate(device){
@@ -135,14 +136,14 @@ function renderDrawer(device,fillForm){if(!device)return;const form=$("#deviceFo
   $("#drawerTitle").textContent=device.deviceId;const cls=statusClass(device);$("#drawerStatus").className=`status-pill ${cls}`;$("#drawerStatus").textContent=statusLabel[device.connectorStatus]||device.connectorStatus;
   $("#drawerTransaction").textContent=device.transactionId===null?"无交易":`交易 #${device.transactionId} · ${formatDuration(device.durationSeconds)}`;
   $("#livePower").textContent=Number(device.powerKw||0).toFixed(1);$("#liveVoltage").textContent=Number(device.voltageV||0).toFixed(0);$("#liveCurrent").textContent=Number(device.currentA||0).toFixed(1);$("#liveSoc").textContent=Math.round(device.soc||0);
-  if(fillForm){fillConfigFields(config);fillVehicleFields(vehicle);}
+  if(fillForm){fillConfigFields(config);fillVehicleFields(vehicle);}i18n.localize($("#detailDrawer"));
 }
 
 function formPayload(){const form=$("#deviceForm"),value=name=>form.elements[name].value,number=name=>Number(value(name));return {connectorId:Number($("#vehicleConnectorTarget").value||1),config:{serverUrl:value("serverUrl").trim(),vendor:value("vendor").trim(),model:value("model").trim(),heartbeatInterval:number("heartbeatInterval"),meterInterval:number("meterInterval"),appendId:form.elements.appendId.checked,autoReconnect:form.elements.autoReconnect.checked,deviceForm:value("deviceForm"),connectorCount:number("connectorCount"),connectorStandard:value("connectorStandard"),powerDistribution:value("powerDistribution"),moduleCount:number("moduleCount"),simultaneousSessions:number("simultaneousSessions"),powerKw:number("powerKw"),maxCurrentA:number("stationMaxCurrentA"),voltage:number("voltage"),phaseCount:number("phaseCount")},vehicle:{name:value("vehicleName").trim(),connectorStandard:value("vehicleConnectorStandard"),onboardChargerKw:number("onboardChargerKw"),batteryCapacityKwh:number("batteryCapacityKwh"),maxPowerKw:number("vehicleMaxPowerKw"),maxCurrentA:number("vehicleMaxCurrentA"),efficiency:number("efficiency"),minVoltageV:number("minVoltageV"),maxVoltageV:number("maxVoltageV"),initialSoc:number("initialSoc"),targetSoc:number("targetSoc")}};}
 $("#deviceForm").addEventListener("submit",async event=>{event.preventDefault();if(!activeId)return;const payload=formPayload();try{const state=await request(`/api/devices/${encodeURIComponent(activeId)}`,{method:"PATCH",body:JSON.stringify(payload)}),saved=(state.connectors||[]).find(item=>item.connectorId===payload.connectorId)?.vehicle||state.vehicle;if(state.config?.device_form!==payload.config.deviceForm||Number(state.config?.connector_count)!==payload.config.connectorCount||state.config?.connector_standard!==payload.config.connectorStandard||saved?.connector_standard!==payload.vehicle.connectorStandard||Number(saved?.onboard_charger_kw)!==payload.vehicle.onboardChargerKw)throw new Error("后端未接受新增参数，请重启 start.cmd 后重试");updateDevice(state);renderDrawer(state,true);showToast("设备和车辆配置已保存");}catch(error){showToast(error.message,"error");}});
 $("#applyDeviceTemplateBtn").addEventListener("click",()=>{const item=deviceTemplates.get($("#deviceTemplateSelect").value);if(!item){showToast("请先选择设备模板","error");return;}fillConfigFields(item.data);showToast(`已读取“${item.name}”，保存后生效`);});
 $("#applyVehicleTemplateBtn").addEventListener("click",()=>{const item=vehicleTemplates.get($("#vehicleTemplateSelect").value);if(!item){showToast("请先选择车辆模板","error");return;}fillVehicleFields(item.data);showToast(`已读取“${item.name}”，保存后生效`);});
-function openSaveTemplate(kind,item=null){const form=$("#saveTemplateForm");form.reset();form.elements.kind.value=kind;form.elements.templateId.value=item?.id||"";form.elements.name.value=item?.name||"";form.elements.description.value=item?.description||"";$("#saveTemplateTitle").textContent=`${item?"编辑":"新建"}${kind==="device"?"设备":"车辆"}模板`;$("#saveTemplateDialog").showModal();setTimeout(()=>form.elements.name.focus(),50);}
+function openSaveTemplate(kind,item=null){const form=$("#saveTemplateForm");form.reset();form.elements.kind.value=kind;form.elements.templateId.value=item?.id||"";form.elements.name.value=item?.name||"";form.elements.description.value=item?.description||"";i18n.setText($("#saveTemplateTitle"),`${item?"编辑":"新建"}${kind==="device"?"设备":"车辆"}模板`);$("#saveTemplateDialog").showModal();setTimeout(()=>form.elements.name.focus(),50);}
 $("#saveDeviceTemplateBtn").addEventListener("click",()=>openSaveTemplate("device"));$("#saveVehicleTemplateBtn").addEventListener("click",()=>openSaveTemplate("vehicle"));
 $("#saveTemplateForm").addEventListener("submit",async event=>{event.preventDefault();const form=event.currentTarget,kind=form.elements.kind.value,id=form.elements.templateId.value,payload=formPayload();try{const body={name:form.elements.name.value.trim(),description:form.elements.description.value.trim()};if(!id)body.data=kind==="device"?payload.config:payload.vehicle;await request(id?`/api/templates/${kind}/${encodeURIComponent(id)}`:`/api/templates/${kind}`,{method:id?"PUT":"POST",body:JSON.stringify(body)});await loadTemplates();form.closest("dialog").close();showToast(id?"模板信息已更新":"已新增模板，原有模板不会被覆盖");}catch(error){showToast(error.message,"error");}});
 
@@ -154,8 +155,8 @@ $("#vehicleConnectorTarget").addEventListener("change",()=>{const device=devices
 
 $$('[data-drawer-tab]').forEach(tab=>tab.addEventListener("click",async()=>{$$('[data-drawer-tab]').forEach(item=>item.classList.toggle("active",item===tab));$$('[data-drawer-panel]').forEach(panel=>panel.classList.toggle("active",panel.dataset.drawerPanel===tab.dataset.drawerTab));if(tab.dataset.drawerTab==="logs"&&activeId)await loadLogs();}));
 async function loadLogs(){try{renderLogs(await request(`/api/devices/${encodeURIComponent(activeId)}/logs`));}catch(error){showToast(error.message,"error");}}
-function renderLogs(logs){$("#logCount").textContent=`${logs.length} 条记录`;$("#logList").innerHTML=logs.length?logs.map(logTemplate).join(""):'<div class="empty-state"><p>暂无通信记录</p></div>';}
-function logTemplate(log){const payload=typeof log.payload==="string"?log.payload:JSON.stringify(log.payload??{},null,2);return `<article class="log-entry ${esc(log.direction)}"><div class="log-meta"><strong>${esc(log.label||log.direction)}</strong><span>${new Date(log.timestamp).toLocaleTimeString("zh-CN",{hour12:false})}</span><span>${esc(log.action||"")}</span></div><pre>${esc(payload)}</pre></article>`;}
+function renderLogs(logs){$("#logCount").textContent=`${logs.length} 条记录`;$("#logList").innerHTML=logs.length?logs.map(logTemplate).join(""):'<div class="empty-state"><p>暂无通信记录</p></div>';i18n.localize($("#logList").parentElement);}
+function logTemplate(log){const payload=typeof log.payload==="string"?i18n.translate(log.payload):JSON.stringify(log.payload??{},null,2);return `<article class="log-entry ${esc(log.direction)}"><div class="log-meta"><strong>${esc(i18n.translate(log.label||log.direction))}</strong><span>${new Date(log.timestamp).toLocaleTimeString(i18n.locale,{hour12:false})}</span><span>${esc(log.action||"")}</span></div><pre>${esc(payload)}</pre></article>`;}
 $("#clearLogsBtn").addEventListener("click",()=>activeId&&runCommand(activeId,"clear_logs",{},"日志已清空").then(()=>renderLogs([])).catch(()=>{}));
 
 $("#searchInput").addEventListener("input",render);$("#statusFilter").addEventListener("change",render);
@@ -173,4 +174,5 @@ $("#deleteDeviceBtn").addEventListener("click",async()=>{if(!activeId||!confirm(
 
 function connectEvents(){const scheme=location.protocol==="https:"?"wss":"ws",socket=new WebSocket(`${scheme}://${location.host}/ws/ui`);socket.onmessage=event=>{if(event.data==="pong")return;const message=JSON.parse(event.data);if(message.type==="init")setOverview(message.data);else if(message.type==="state")updateDevice(message.data);else if(message.type==="device_added")updateDevice(message.data);else if(message.type==="devices_added"){message.data.forEach(updateDevice);}else if(message.type==="device_removed"){devices.delete(message.deviceId);selected.delete(message.deviceId);render();}else if(message.type==="templates_changed")setTemplates(message.data);else if(message.type==="log"&&message.deviceId===activeId&&$("[data-drawer-panel=logs]").classList.contains("active")){loadLogs();}else if(message.type==="logs_cleared"&&message.deviceId===activeId)renderLogs([]);};socket.onopen=()=>setInterval(()=>socket.readyState===WebSocket.OPEN&&socket.send("ping"),20000);socket.onclose=()=>setTimeout(connectEvents,1500);socket.onerror=()=>socket.close();}
 
+window.addEventListener("localechange",()=>{render();if(activeId)renderDrawer(devices.get(activeId),false);renderTemplateControls();i18n.localize(document);});
 Promise.all([refresh(),loadTemplates()]).catch(error=>showToast(error.message,"error"));connectEvents();

@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light">
   <title>OCPP 设备模拟器</title>
   <link rel="stylesheet" href="/static/styles.css?v=3.4.0">
+  <link rel="stylesheet" href="/static/i18n.css?v=3.5.0">
 </head>
 <body>
   <header class="topbar">
@@ -123,6 +124,7 @@
 
   <dialog id="saveTemplateDialog"><form method="dialog" id="saveTemplateForm"><header><div><span class="eyebrow">保存当前参数</span><h2 id="saveTemplateTitle">新建设备模板</h2></div><button value="cancel" class="icon-button">×</button></header><div class="dialog-body"><input name="kind" type="hidden"><input name="templateId" type="hidden"><label class="full"><span>模板名称</span><input name="name" maxlength="60" autocomplete="off" required></label><label class="full"><span>备注（可选）</span><input name="description" maxlength="120" autocomplete="off" placeholder="例如：园区 360 kW 快充方案"></label></div><footer><button value="cancel" class="button">取消</button><button value="default" class="button primary">保存模板</button></footer></form></dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=3.4.0" defer></script>
+  <script src="/static/i18n.js?v=3.5.0" defer></script>
+  <script src="/static/app.js?v=3.5.0" defer></script>
 </body>
 </html>
