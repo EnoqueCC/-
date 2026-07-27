@@ -55,6 +55,8 @@ class SimulatorIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "chargePointId": "PY_TEST",
             "appendId": True,
             "autoReconnect": False,
+            "connectorCount": 2,
+            "simultaneousSessions": 2,
         })
         await self._wait_until(lambda: self.simulator.connected)
         await self._wait_until(lambda: any(action == "BootNotification" for action, _ in self.calls))
@@ -89,6 +91,16 @@ class SimulatorIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.simulator.transaction_id)
         self.assertEqual(self.simulator.connector_status, "Preparing")
 
+    async def test_second_connector_uses_its_id_in_transaction_and_meter_calls(self):
+        self.assertTrue(await self.simulator.authorize("SECOND", 2))
+        self.assertTrue(await self.simulator.start_transaction("SECOND", 2))
+        await self.simulator.send_meter_values(2)
+        start = next(payload for action, payload in self.calls if action == "StartTransaction")
+        meter = next(payload for action, payload in self.calls if action == "MeterValues")
+        self.assertEqual(start["connectorId"], 2)
+        self.assertEqual(meter["connectorId"], 2)
+        self.assertEqual(meter["transactionId"], 0)
+
 
 class FleetTests(unittest.IsolatedAsyncioTestCase):
     async def test_vehicle_limits_actual_output(self):
@@ -100,8 +112,8 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
             "vehicle": {"maxPowerKw": 500, "maxCurrentA": 400, "minVoltageV": 600, "maxVoltageV": 900},
         })
         power, voltage, current = simulator.electrical_output()
-        self.assertEqual(power, 320)
-        self.assertEqual(voltage, 800)
+        self.assertAlmostEqual(power, 262.4)
+        self.assertAlmostEqual(voltage, 656)
         self.assertEqual(current, 400)
 
     async def test_station_negotiates_down_to_vehicle_max_voltage(self):
@@ -115,8 +127,8 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
         })
         power, voltage, current = simulator.electrical_output()
         self.assertEqual(power, 120)
-        self.assertEqual(voltage, 800)
-        self.assertEqual(current, 50)
+        self.assertEqual(voltage, 656)
+        self.assertAlmostEqual(current, 120000 / (656 * 3))
 
     async def test_multi_connector_power_distribution_and_port_compatibility(self):
         simulator = OcppSimulator(config={
@@ -134,9 +146,72 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
         snapshot = simulator.snapshot()
         self.assertEqual(len(snapshot["connectors"]), 2)
         self.assertTrue(snapshot["connectors"][0]["operational"])
-        self.assertFalse(snapshot["connectors"][1]["operational"])
+        self.assertTrue(snapshot["connectors"][1]["operational"])
         await simulator.configure_vehicle({"connectorStandard": "GB/T DC"})
         self.assertEqual(simulator.electrical_output()[0], 0)
+
+    async def test_dc_voltage_rises_and_cv_power_tapers(self):
+        simulator = OcppSimulator(config={
+            "chargePointId": "CURVE_TEST", "powerKw": 800, "maxCurrentA": 400, "voltage": 800,
+            "vehicle": {"maxPowerKw": 800, "maxCurrentA": 400, "maxVoltageV": 800},
+        })
+        connector = simulator.connectors[0]
+        connector.soc = 10
+        low_power, low_voltage, low_current = connector.electrical_output(800)
+        connector.soc = 50
+        mid_power, mid_voltage, _ = connector.electrical_output(800)
+        connector.soc = 95
+        high_power, high_voltage, _ = connector.electrical_output(800)
+        self.assertLess(low_voltage, mid_voltage)
+        self.assertLess(mid_voltage, high_voltage)
+        self.assertLessEqual(high_voltage, 800)
+        self.assertAlmostEqual(low_current, 400)
+        self.assertLess(high_power, mid_power)
+
+    async def test_dynamic_water_filling_and_fixed_connector_caps(self):
+        simulator = OcppSimulator(config={
+            "chargePointId": "ALLOCATE_TEST", "connectorCount": 2, "simultaneousSessions": 2,
+            "powerKw": 300, "powerDistribution": "dynamic", "maxCurrentA": 1000, "voltage": 800,
+            "vehicle": {"maxPowerKw": 300},
+        })
+        first, second = simulator.connectors
+        first.status = second.status = "Charging"
+        both = simulator._allocate_power()
+        self.assertAlmostEqual(both[first], 150)
+        self.assertAlmostEqual(both[second], 150)
+        second.status = "Available"
+        solo = simulator._allocate_power()
+        self.assertGreater(solo[first], both[first])
+        simulator.config.power_distribution = "equal"
+        fixed = simulator._allocate_power()
+        self.assertEqual(fixed[first], 150)
+
+    async def test_connectors_hold_independent_transactions_and_queue(self):
+        simulator = OcppSimulator(config={
+            "chargePointId": "TRANSACTION_TEST", "connectorCount": 2, "simultaneousSessions": 1,
+        })
+
+        async def fake_call(action, payload):
+            if action == "Authorize":
+                return {"idTagInfo": {"status": "Accepted"}}
+            if action == "StartTransaction":
+                return {"transactionId": payload["connectorId"] * 10, "idTagInfo": {"status": "Accepted"}}
+            return {}
+
+        simulator.call = fake_call
+        self.assertTrue(await simulator.authorize("FIRST", 1))
+        self.assertTrue(await simulator.start_transaction("FIRST", 1))
+        self.assertTrue(await simulator.authorize("SECOND", 2))
+        self.assertTrue(await simulator.start_transaction("SECOND", 2))
+        self.assertEqual([connector.transaction_id for connector in simulator.connectors], [10, 20])
+        self.assertEqual(simulator.connectors[0].status, "Charging")
+        self.assertEqual(simulator.connectors[1].status, "SuspendedEVSE")
+        self.assertTrue(all(item["operational"] for item in simulator.snapshot()["connectors"]))
+        simulator.connectors[0].transaction_id = None
+        simulator.connectors[0].status = "Preparing"
+        await simulator._promote_queued()
+        self.assertEqual(simulator.connectors[1].status, "Charging")
+        await simulator.shutdown()
 
     async def test_new_device_and_vehicle_fields_are_saved(self):
         manager = SimulatorManager()
@@ -149,6 +224,9 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["config"]["module_count"], 18)
         self.assertEqual(state["vehicle"]["connector_standard"], "GB/T DC")
         self.assertEqual(state["vehicle"]["onboard_charger_kw"], 44)
+        await manager.command("teste0617001", "configure_vehicle", {"name": "二号枪车辆", "maxCurrentA": 180}, 2)
+        self.assertEqual(manager.get("teste0617001").connectors[1].vehicle.name, "二号枪车辆")
+        self.assertEqual(manager.get("teste0617001").connectors[0].vehicle.max_current_a, 1000)
         await manager.shutdown()
 
     async def test_manager_generates_unique_devices_and_batches_configuration(self):
@@ -200,6 +278,29 @@ class TemplateStoreTests(unittest.TestCase):
             store.create("device", {"name": "自定义桩", "data": {}})
             with self.assertRaisesRegex(ValueError, "已存在"):
                 store.create("device", {"name": "自定义桩", "data": {}})
+
+    def test_template_categories_groups_and_batch_management(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = TemplateStore(Path(directory) / "templates.json")
+            first = store.create("device", {"name": "园区双枪", "category": "直流设备", "group": "园区", "data": {"connectorCount": 2}})
+            second = store.create("vehicle", {"name": "物流车", "category": "商用车", "group": "车队", "data": {"name": "物流车"}})
+            overview = store.overview()
+            self.assertIn("直流设备", overview["categories"])
+            self.assertIn("车队", overview["groups"])
+
+            organized = store.batch({
+                "action": "organize",
+                "items": [{"kind": "device", "id": first["id"]}, {"kind": "vehicle", "id": second["id"]}],
+                "group": "巴西测试组",
+            })
+            self.assertEqual(organized["succeeded"], 2)
+            self.assertEqual(store.get("device", first["id"])["group"], "巴西测试组")
+            self.assertEqual(store.get("vehicle", second["id"])["group"], "巴西测试组")
+
+            deleted = store.batch({"action": "delete", "items": [{"kind": "device", "id": first["id"]}]})
+            self.assertEqual(deleted["succeeded"], 1)
+            with self.assertRaisesRegex(ValueError, "不存在"):
+                store.get("device", first["id"])
 
 
 if __name__ == "__main__":

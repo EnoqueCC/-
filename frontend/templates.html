@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>模板库 · OCPP Simulator</title>
+  <link rel="stylesheet" href="/static/templates.css?v=3.4.0">
+</head>
+<body>
+  <header class="library-topbar">
+    <a class="back-link" href="/">← 返回设备</a>
+    <div class="library-brand"><span>⚡</span><div><b>OCPP Simulator</b><small>模板资产管理</small></div></div>
+    <button id="newTemplateBtn" class="primary-button">＋ 增加模板</button>
+  </header>
+
+  <main class="library-page">
+    <section class="library-hero">
+      <div><span class="eyebrow">持久化配置</span><h1>模板库</h1><p>集中管理不同设备与车辆方案，通过分类和分组快速复用。</p></div>
+      <div class="library-stats"><div><b id="totalTemplates">0</b><span>全部模板</span></div><div><b id="deviceTemplatesCount">0</b><span>设备模板</span></div><div><b id="vehicleTemplatesCount">0</b><span>车辆模板</span></div></div>
+    </section>
+
+    <section class="library-toolbar" aria-label="模板筛选">
+      <div class="kind-tabs" role="tablist"><button class="active" data-kind-filter="all">全部</button><button data-kind-filter="device">设备</button><button data-kind-filter="vehicle">车辆</button></div>
+      <label class="search-box"><span>⌕</span><input id="templateSearch" type="search" placeholder="搜索名称、接口或说明"></label>
+      <select id="categoryFilter" aria-label="类别筛选"><option value="">全部类别</option></select>
+      <select id="groupFilter" aria-label="分组筛选"><option value="">全部分组</option></select>
+      <button id="selectVisibleTemplates" class="quiet-button">选择当前结果</button>
+      <span id="filterResult">0 个结果</span>
+    </section>
+
+    <section id="templateGroups" class="template-groups" aria-live="polite"></section>
+    <section id="libraryEmpty" class="library-empty hidden"><div>▦</div><h2>没有匹配的模板</h2><p>调整筛选条件，或创建新的参数模板。</p><button class="primary-button" data-open-create>增加模板</button></section>
+  </main>
+
+  <aside id="templateBatchBar" class="template-batch-bar" aria-label="模板批量操作">
+    <strong>已选择 <span id="selectedTemplatesCount">0</span> 个</strong>
+    <input id="batchCategory" list="categoryOptions" placeholder="批量设置类别">
+    <input id="batchGroup" list="groupOptions" placeholder="批量移动到分组">
+    <button id="batchOrganizeBtn">应用分类/分组</button>
+    <button id="batchDeleteBtn" class="danger">批量删除</button>
+    <button id="clearTemplateSelection" class="close-button" aria-label="取消选择">×</button>
+  </aside>
+
+  <dialog id="templateEditor">
+    <form id="templateEditorForm">
+      <header><div><span class="eyebrow">模板参数</span><h2 id="editorTitle">增加模板</h2></div><button type="button" class="close-button" data-close-editor>×</button></header>
+      <div class="editor-body">
+        <input name="templateId" type="hidden">
+        <div class="editor-grid">
+          <label><span>模板类型</span><select name="kind"><option value="device">设备模板</option><option value="vehicle">车辆模板</option></select></label>
+          <label><span>模板名称</span><input name="name" maxlength="60" required></label>
+          <label><span>类别</span><input name="category" list="categoryOptions" maxlength="60" required></label>
+          <label><span>分组</span><input name="group" list="groupOptions" maxlength="60" required></label>
+          <label class="wide"><span>说明</span><input name="description" maxlength="120" placeholder="简要说明适用场景"></label>
+        </div>
+
+        <section data-editor-kind="device"><h3>设备能力</h3><div class="editor-grid">
+          <label><span>设备形态</span><select name="deviceForm"><option value="integrated">一体式</option><option value="split">分体式</option><option value="wallbox">壁挂式</option><option value="mobile">移动式</option></select></label>
+          <label><span>充电口标准</span><select name="deviceConnectorStandard"></select></label>
+          <label><span>枪口数量</span><input name="connectorCount" type="number" min="1" max="12" value="1"></label>
+          <label><span>并发枪数</span><input name="simultaneousSessions" type="number" min="1" max="12" value="1"></label>
+          <label><span>功率分配</span><select name="powerDistribution"><option value="dynamic">动态共享</option><option value="equal">固定均分</option><option value="independent">每枪独立</option></select></label>
+          <label><span>功率模块数</span><input name="moduleCount" type="number" min="1" max="100" value="1"></label>
+          <label><span>最大功率 kW</span><input name="powerKw" type="number" min="0" max="1500" step="0.1" value="120"></label>
+          <label><span>最大电流 A</span><input name="stationMaxCurrentA" type="number" min="0" max="3000" step="0.1" value="250"></label>
+          <label><span>最高电压 V</span><input name="voltage" type="number" min="100" max="1500" value="750"></label>
+          <label><span>相数</span><select name="phaseCount"><option value="1">单相 / DC</option><option value="3">三相</option></select></label>
+          <label><span>厂商</span><input name="vendor" value="Evowatt"></label><label><span>型号</span><input name="model" value="Template Device"></label>
+        </div></section>
+
+        <section data-editor-kind="vehicle" class="hidden"><h3>车辆能力</h3><div class="editor-grid">
+          <label><span>充电口标准</span><select name="vehicleConnectorStandard"></select></label>
+          <label><span>电池容量 kWh</span><input name="batteryCapacityKwh" type="number" min="1" max="2000" value="80"></label>
+          <label><span>最大功率 kW</span><input name="vehicleMaxPowerKw" type="number" min="0" max="1500" value="180"></label>
+          <label><span>最大电流 A</span><input name="vehicleMaxCurrentA" type="number" min="0" max="3000" value="500"></label>
+          <label><span>最低电压 V</span><input name="minVoltageV" type="number" min="50" max="1500" value="200"></label>
+          <label><span>最高电压 V</span><input name="maxVoltageV" type="number" min="50" max="1500" value="1000"></label>
+          <label><span>初始 SOC %</span><input name="initialSoc" type="number" min="0" max="100" value="20"></label>
+          <label><span>目标 SOC %</span><input name="targetSoc" type="number" min="1" max="100" value="90"></label>
+          <label><span>充电效率</span><input name="efficiency" type="number" min="0.5" max="1" step="0.01" value="0.95"></label>
+          <label><span>车载充电机 kW</span><input name="onboardChargerKw" type="number" min="0" max="1000" value="22"></label>
+        </div></section>
+      </div>
+      <footer><button type="button" class="quiet-button" data-close-editor>取消</button><button class="primary-button" type="submit">保存模板</button></footer>
+    </form>
+  </dialog>
+
+  <datalist id="categoryOptions"></datalist><datalist id="groupOptions"></datalist>
+  <div id="toast" class="library-toast" role="status" aria-live="polite"></div>
+  <script src="/static/templates.js?v=3.4.0" defer></script>
+</body>
+</html>

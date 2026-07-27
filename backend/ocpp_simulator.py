@@ -183,6 +183,10 @@ def _bounded_float(value: Any, minimum: float, maximum: float, label: str) -> fl
 
 
 CONNECTOR_STANDARDS = {"GB/T DC", "GB/T AC", "CCS1", "CCS2", "CHAdeMO", "Type 1", "Type 2", "NACS", "MCS"}
+AC_CONNECTOR_STANDARDS = {"GB/T AC", "Type 1", "Type 2"}
+CHARGE_CV_KNEE_SOC = 80.0
+CHARGE_CURRENT_FLOOR = 0.10
+PACK_VOLTAGE_LOW_FRAC = 0.82
 
 
 def _connector_standard(value: Any, label: str) -> str:
@@ -190,6 +194,62 @@ def _connector_standard(value: Any, label: str) -> str:
     if result not in CONNECTOR_STANDARDS:
         raise ValueError(f"{label}不受支持")
     return result
+
+
+@dataclass(eq=False)
+class Connector:
+    """Independent EVSE connector state and its simplified CC/CP/CV model."""
+
+    connector_id: int
+    standard: str
+    vehicle: VehicleProfile
+    config: SimulatorConfig
+    status: str = "Available"
+    error_code: str = "NoError"
+    pre_fault_status: str | None = None
+    transaction_id: int | None = None
+    id_tag: str | None = None
+    meter_wh: float = 0.0
+    transaction_meter_start_wh: float = 0.0
+    soc: float = 0.0
+    transaction_started_at: float | None = None
+    last_meter_tick: float | None = None
+    pending_availability: str | None = None
+    queued_at: float | None = None
+    allocated_power_kw: float = 0.0
+
+    def connector_compatible(self) -> bool:
+        return self.standard == self.vehicle.connector_standard
+
+    def voltage_compatible(self) -> bool:
+        return float(self.config.voltage) >= self.vehicle.min_voltage_v
+
+    def electrical_output(self, power_budget_kw: float = math.inf) -> tuple[float, float, float]:
+        if not self.connector_compatible() or not self.voltage_compatible():
+            return 0.0, float(self.config.voltage), 0.0
+        top_voltage = min(float(self.config.voltage), float(self.vehicle.max_voltage_v))
+        current_max = min(float(self.config.max_current_a), float(self.vehicle.max_current_a))
+        soc = max(0.0, min(100.0, float(self.soc)))
+        voltage = top_voltage if self.standard in AC_CONNECTOR_STANDARDS else top_voltage * (
+            PACK_VOLTAGE_LOW_FRAC + (1.0 - PACK_VOLTAGE_LOW_FRAC) * soc / 100.0
+        )
+        if soc <= CHARGE_CV_KNEE_SOC:
+            taper_current = current_max
+        else:
+            fraction = (soc - CHARGE_CV_KNEE_SOC) / (100.0 - CHARGE_CV_KNEE_SOC)
+            taper_current = current_max * (1.0 - (1.0 - CHARGE_CURRENT_FLOOR) * fraction)
+        power_ceiling = min(max(0.0, float(power_budget_kw)), float(self.vehicle.max_power_kw))
+        if self.standard in AC_CONNECTOR_STANDARDS:
+            power_ceiling = min(power_ceiling, float(self.vehicle.onboard_charger_kw))
+        power_from_current = voltage * taper_current * self.config.phase_count / 1000.0
+        power_kw = min(power_from_current, power_ceiling)
+        current = power_kw * 1000.0 / (voltage * self.config.phase_count) if voltage else 0.0
+        return max(0.0, power_kw), voltage, max(0.0, current)
+
+    def power_demand_kw(self) -> float:
+        if self.status != "Charging":
+            return 0.0
+        return self.electrical_output(math.inf)[0]
 
 
 class OcppSimulator:
@@ -200,11 +260,13 @@ class OcppSimulator:
 
     def __init__(self, emit: EventCallback | None = None, config: dict[str, Any] | None = None) -> None:
         self.config = SimulatorConfig()
-        self.vehicle = VehicleProfile()
+        vehicle_values: dict[str, Any] = {}
+        connector_values: list[dict[str, Any]] = []
         if config:
             vehicle_values = config.get("vehicle") if isinstance(config.get("vehicle"), dict) else {}
-            self.config.update({key: value for key, value in config.items() if key != "vehicle"})
-            self.vehicle.update(vehicle_values)
+            connector_values = config.get("connectors") if isinstance(config.get("connectors"), list) else []
+            self.config.update({key: value for key, value in config.items() if key not in {"vehicle", "connectors"}})
+        self.connectors = [self._new_connector(index + 1, vehicle_values, connector_values) for index in range(self.config.connector_count)]
         self._emit_callback = emit
         self._ws: ClientConnection | None = None
         self._send_lock = asyncio.Lock()
@@ -224,56 +286,94 @@ class OcppSimulator:
         self._logs: deque[dict[str, Any]] = deque(maxlen=self.MAX_LOGS)
 
         self.connection_state = "disconnected"
-        self.connector_status = "Available"
-        self.error_code = "NoError"
-        self.pre_fault_status: str | None = None
-        self.transaction_id: int | None = None
-        self.id_tag: str | None = None
-        self.meter_wh = 0.0
-        self._transaction_meter_start_wh = 0.0
-        self.soc = self.vehicle.initial_soc
-        self.transaction_started_at: float | None = None
-        self._last_meter_tick: float | None = None
-        self._pending_availability: str | None = None
+
+    def _new_connector(
+        self, connector_id: int, default_vehicle: dict[str, Any] | None = None,
+        connector_values: list[dict[str, Any]] | None = None,
+    ) -> Connector:
+        defaults = {
+            "battery_capacity_kwh": self.config.battery_capacity_kwh,
+            "initial_soc": self.config.initial_soc,
+            "target_soc": self.config.target_soc,
+            "connector_standard": self.config.connector_standard,
+        }
+        vehicle = VehicleProfile()
+        vehicle.update({**defaults, **(default_vehicle or {})})
+        item = connector_values[connector_id - 1] if connector_values and connector_id <= len(connector_values) else {}
+        if isinstance(item.get("vehicle"), dict):
+            vehicle.update(item["vehicle"])
+        standard = _connector_standard(item.get("standard", self.config.connector_standard), "连接器标准")
+        return Connector(connector_id, standard, vehicle, self.config, soc=vehicle.initial_soc)
+
+    def _connector(self, connector_id: int = 1) -> Connector:
+        try:
+            connector_id = int(connector_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("connectorId 必须是整数") from exc
+        if not 1 <= connector_id <= len(self.connectors):
+            raise ValueError(f"connectorId 必须在 1–{len(self.connectors)} 之间")
+        return self.connectors[connector_id - 1]
+
+    # Backward-compatible single-connector views used by existing scripts.
+    vehicle = property(lambda self: self.connectors[0].vehicle)
+    connector_status = property(lambda self: self.connectors[0].status, lambda self, value: setattr(self.connectors[0], "status", value))
+    error_code = property(lambda self: self.connectors[0].error_code, lambda self, value: setattr(self.connectors[0], "error_code", value))
+    pre_fault_status = property(lambda self: self.connectors[0].pre_fault_status, lambda self, value: setattr(self.connectors[0], "pre_fault_status", value))
+    transaction_id = property(lambda self: self.connectors[0].transaction_id, lambda self, value: setattr(self.connectors[0], "transaction_id", value))
+    id_tag = property(lambda self: self.connectors[0].id_tag, lambda self, value: setattr(self.connectors[0], "id_tag", value))
+    meter_wh = property(lambda self: self.connectors[0].meter_wh, lambda self, value: setattr(self.connectors[0], "meter_wh", value))
+    soc = property(lambda self: self.connectors[0].soc, lambda self, value: setattr(self.connectors[0], "soc", value))
+    transaction_started_at = property(lambda self: self.connectors[0].transaction_started_at, lambda self, value: setattr(self.connectors[0], "transaction_started_at", value))
 
     @property
     def connected(self) -> bool:
         return self._ws is not None and self.connection_state == "connected"
 
     def snapshot(self) -> dict[str, Any]:
-        duration = 0
-        if self.transaction_started_at is not None:
-            duration = max(0, int(time.monotonic() - self.transaction_started_at))
-        actual_power, actual_voltage, actual_current = self.electrical_output()
-        connectors = []
-        for connector_id in range(1, self.config.connector_count + 1):
-            is_primary = connector_id == 1
-            connectors.append({
-                "connectorId": connector_id,
-                "status": self.connector_status if is_primary else ("Available" if self.connected else "Unavailable"),
-                "transactionId": self.transaction_id if is_primary else None,
-                "powerKw": round(actual_power if is_primary and self.connector_status == "Charging" else 0, 1),
-                "soc": round(self.soc, 1) if is_primary else None,
-                "operational": is_primary,
+        connector_snapshots = []
+        for connector in self.connectors:
+            budget = connector.allocated_power_kw if connector.status == "Charging" else 0.0
+            power, voltage, current = connector.electrical_output(budget)
+            duration = max(0, int(time.monotonic() - connector.transaction_started_at)) if connector.transaction_started_at else 0
+            connector_snapshots.append({
+                "connectorId": connector.connector_id,
+                "standard": connector.standard,
+                "status": connector.status,
+                "errorCode": connector.error_code,
+                "transactionId": connector.transaction_id,
+                "idTag": connector.id_tag,
+                "operational": True,
+                "powerKw": round(power if connector.status == "Charging" else 0.0, 1),
+                "voltageV": round(voltage if connector.status == "Charging" else 0.0, 1),
+                "currentA": round(current if connector.status == "Charging" else 0.0, 1),
+                "soc": round(connector.soc, 1),
+                "energyKwh": round(connector.meter_wh / 1000.0, 3),
+                "durationSeconds": duration,
+                "vehicle": asdict(connector.vehicle),
             })
+        active = [item for item in connector_snapshots if item["transactionId"] is not None]
+        representative = next((item for item in connector_snapshots if item["status"] == "Charging"), connector_snapshots[0])
+        transaction = active[0] if active else None
+        fault = next((connector for connector in self.connectors if connector.status == "Faulted"), None)
         return {
             "deviceId": self.config.charge_point_id,
             "connection": self.connection_state,
             "connected": self.connected,
-            "connectorStatus": self.connector_status,
-            "errorCode": self.error_code,
-            "transactionId": self.transaction_id,
-            "idTag": self.id_tag,
-            "energyKwh": round(self.meter_wh / 1000, 3),
-            "powerKw": round(actual_power if self.connector_status == "Charging" else 0, 1),
-            "voltageV": round(actual_voltage if self.connector_status == "Charging" else 0, 1),
-            "currentA": round(actual_current if self.connector_status == "Charging" else 0, 1),
-            "soc": round(self.soc, 1),
-            "durationSeconds": duration,
+            "connectorStatus": representative["status"],
+            "errorCode": fault.error_code if fault else "NoError",
+            "transactionId": transaction["transactionId"] if transaction else None,
+            "idTag": transaction["idTag"] if transaction else None,
+            "energyKwh": round(sum(connector.meter_wh for connector in self.connectors) / 1000.0, 3),
+            "powerKw": round(sum(item["powerKw"] for item in connector_snapshots), 1),
+            "voltageV": representative["voltageV"],
+            "currentA": representative["currentA"],
+            "soc": representative["soc"],
+            "durationSeconds": transaction["durationSeconds"] if transaction else 0,
+            "activeSessions": len(active),
             "reconnectAttempt": self._reconnect_attempt,
             "config": asdict(self.config),
-            "vehicle": asdict(self.vehicle),
-            "connectors": connectors,
+            "vehicle": representative["vehicle"],
+            "connectors": connector_snapshots,
         }
 
     def logs(self) -> list[dict[str, Any]]:
@@ -320,61 +420,62 @@ class OcppSimulator:
             "targetSoc": "target_soc",
         }
         legacy = {target: values[source] for source, target in legacy_vehicle_keys.items() if source in values}
-        self.config.update({key: value for key, value in values.items() if key != "vehicle"})
-        if vehicle_values or legacy:
-            self.vehicle.update({**legacy, **vehicle_values})
-        if self.transaction_id is None:
-            self.soc = self.vehicle.initial_soc
+        old_count = len(self.connectors)
+        old_standard = self.config.connector_standard
+        self.config.update({key: value for key, value in values.items() if key not in {"vehicle", "connectors"}})
+        while len(self.connectors) < self.config.connector_count:
+            self.connectors.append(self._new_connector(len(self.connectors) + 1, {**legacy, **vehicle_values}))
+        if len(self.connectors) > self.config.connector_count:
+            removed = self.connectors[self.config.connector_count:]
+            if any(connector.transaction_id is not None for connector in removed):
+                self.config.connector_count = old_count
+                raise RuntimeError("不能移除有进行中交易的连接器")
+            del self.connectors[self.config.connector_count:]
+        for connector in self.connectors:
+            connector.config = self.config
+            if connector.standard == old_standard:
+                connector.standard = self.config.connector_standard
+            if vehicle_values or legacy:
+                connector.vehicle.update({**legacy, **vehicle_values})
+            if connector.transaction_id is None:
+                connector.soc = connector.vehicle.initial_soc
         await self._emit_state()
 
-    async def configure_vehicle(self, values: dict[str, Any]) -> None:
+    async def configure_vehicle(self, values: dict[str, Any], connector_id: int = 1) -> None:
+        connector = self._connector(connector_id)
         blocked = {
-            "initialSoc": self.vehicle.initial_soc,
-            "initial_soc": self.vehicle.initial_soc,
-            "batteryCapacityKwh": self.vehicle.battery_capacity_kwh,
-            "battery_capacity_kwh": self.vehicle.battery_capacity_kwh,
+            "initialSoc": connector.vehicle.initial_soc,
+            "initial_soc": connector.vehicle.initial_soc,
+            "batteryCapacityKwh": connector.vehicle.battery_capacity_kwh,
+            "battery_capacity_kwh": connector.vehicle.battery_capacity_kwh,
         }
-        if self.transaction_id is not None:
+        if connector.transaction_id is not None:
             changed_locked = any(key in values and float(values[key]) != current for key, current in blocked.items())
             if changed_locked:
                 raise RuntimeError("交易进行中不能修改初始 SOC 或电池容量")
-        self.vehicle.update(values)
-        if self.transaction_id is None:
-            self.soc = self.vehicle.initial_soc
-        elif self.connector_status == "Charging" and (not self._voltage_compatible() or not self._connector_compatible()):
-            await self.set_status("SuspendedEV")
-            reason = "充电口标准不匹配" if not self._connector_compatible() else "车辆接受电压范围与充电桩输出不兼容"
+        connector.vehicle.update(values)
+        if connector.transaction_id is None:
+            connector.soc = connector.vehicle.initial_soc
+        elif connector.status == "Charging" and (not connector.voltage_compatible() or not connector.connector_compatible()):
+            await self.set_status("SuspendedEV", connector_id=connector_id)
+            reason = "充电口标准不匹配" if not connector.connector_compatible() else "车辆接受电压范围与充电桩输出不兼容"
             await self.log_system(reason)
-        elif self.connector_status == "SuspendedEV" and self.soc < self.vehicle.target_soc and self._voltage_compatible() and self._connector_compatible():
-            await self.set_status("Charging")
+        elif connector.status == "SuspendedEV" and connector.soc < connector.vehicle.target_soc and connector.voltage_compatible() and connector.connector_compatible():
+            await self.set_status("Charging", connector_id=connector_id)
             await self.log_system("车辆参数已兼容，继续充电")
         await self._emit_state()
 
     def _voltage_compatible(self) -> bool:
-        # Treat the EVSE voltage setting as its available upper limit. A real
-        # charger negotiates downward when the EV accepts a lower voltage.
-        return float(self.config.voltage) >= self.vehicle.min_voltage_v
+        return self._connector().voltage_compatible()
 
     def _connector_compatible(self) -> bool:
-        return self.config.connector_standard == self.vehicle.connector_standard
+        return self._connector().connector_compatible()
 
-    def electrical_output(self) -> tuple[float, float, float]:
-        """Return actual kW, V and per-phase A after EVSE and EV limits."""
-        voltage = min(float(self.config.voltage), float(self.vehicle.max_voltage_v))
-        if not self._voltage_compatible() or not self._connector_compatible():
-            return 0.0, float(self.config.voltage), 0.0
-        current = min(float(self.config.max_current_a), float(self.vehicle.max_current_a))
-        electrical_kw = voltage * current * self.config.phase_count / 1000
-        station_power_kw = float(self.config.power_kw)
-        if self.config.power_distribution == "equal":
-            station_power_kw /= self.config.connector_count
-        elif self.config.power_distribution == "dynamic":
-            station_power_kw /= self.config.simultaneous_sessions
-        power_kw = min(station_power_kw, float(self.vehicle.max_power_kw), electrical_kw)
-        if self.config.connector_standard in {"GB/T AC", "Type 1", "Type 2"}:
-            power_kw = min(power_kw, self.vehicle.onboard_charger_kw)
-        actual_current = power_kw * 1000 / voltage / self.config.phase_count if voltage else 0.0
-        return max(0.0, power_kw), voltage, max(0.0, actual_current)
+    def electrical_output(self, power_budget_kw: float | None = None, connector_id: int = 1) -> tuple[float, float, float]:
+        connector = self._connector(connector_id)
+        if power_budget_kw is None:
+            power_budget_kw = self.config.power_kw / self.config.connector_count if self.config.power_distribution in {"equal", "independent"} else self.config.power_kw
+        return connector.electrical_output(power_budget_kw)
 
     async def connect(self, values: dict[str, Any] | None = None) -> None:
         if values:
@@ -433,11 +534,11 @@ class OcppSimulator:
                     await self._emit_state()
                     await self.log_system("WebSocket 已重新连接" if was_reconnect else "WebSocket 连接已建立")
                     self._receive_task = asyncio.create_task(self._receive_loop(websocket), name="ocpp-receive")
-                    ready_status = self.connector_status if self.transaction_id is not None else "Preparing"
-                    accepted = await self.boot(ready_status=ready_status)
-                    if accepted and self.transaction_id is not None:
+                    accepted = await self.boot(ready_status="Preparing")
+                    if accepted and any(connector.transaction_id is not None for connector in self.connectors):
                         await self._ensure_transaction_tasks()
-                        await self.log_system(f"交易 #{self.transaction_id} 已在重连后恢复")
+                        restored = ", ".join(f"枪 {c.connector_id} 交易 #{c.transaction_id}" for c in self.connectors if c.transaction_id is not None)
+                        await self.log_system(f"{restored} 已在重连后恢复")
                     await self._receive_task
             except asyncio.CancelledError:
                 raise
@@ -562,12 +663,14 @@ class OcppSimulator:
             accepted = response.get("status") == "Accepted"
             if accepted:
                 self._ever_booted = True
-                if ready_status is not None:
-                    self.connector_status = ready_status
-                    self.error_code = "NoError"
+                for connector in self.connectors:
+                    if connector.transaction_id is None and ready_status is not None:
+                        connector.status = ready_status
+                        connector.error_code = "NoError"
                 await self._start_heartbeat()
                 await self.log_system(f"BootNotification 已接受，OCPP 心跳间隔 {self.config.heartbeat_interval} 秒")
-                await self.send_status(self.connector_status, self.error_code)
+                for connector in self.connectors:
+                    await self.send_status(connector.status, connector.error_code, connector.connector_id)
             else:
                 await self.log_system(f"BootNotification 状态：{response.get('status', 'Unknown')}", error=True)
             await self._emit_state()
@@ -591,40 +694,42 @@ class OcppSimulator:
                 await self.log_system(f"Heartbeat 失败：{exc}", error=True)
                 break
 
-    async def authorize(self, id_tag: str) -> bool:
+    async def authorize(self, id_tag: str, connector_id: int = 1) -> bool:
+        connector = self._connector(connector_id)
         id_tag = id_tag.strip()
         if not id_tag:
             raise ValueError("idTag 不能为空")
         response = await self.call("Authorize", {"idTag": id_tag})
         accepted = response.get("idTagInfo", {}).get("status") == "Accepted"
         if accepted:
-            self.id_tag = id_tag
-            await self.set_status("Preparing")
-            await self.log_system(f"授权通过：{id_tag}")
+            connector.id_tag = id_tag
+            await self.set_status("Preparing", connector_id=connector_id)
+            await self.log_system(f"枪 {connector_id} 授权通过：{id_tag}")
         else:
             await self.log_system(f"授权被拒绝：{response.get('idTagInfo', {}).get('status', 'Unknown')}", error=True)
         await self._emit_state()
         return accepted
 
-    async def start_transaction(self, id_tag: str | None = None) -> bool:
-        if self.transaction_id is not None:
+    async def start_transaction(self, id_tag: str | None = None, connector_id: int = 1) -> bool:
+        connector = self._connector(connector_id)
+        if connector.transaction_id is not None:
             raise RuntimeError("已有进行中的交易")
-        if self.connector_status not in {"Available", "Preparing", "Reserved"}:
-            raise RuntimeError(f"当前状态 {self.connector_status} 不允许开始交易")
-        tag = (id_tag or self.id_tag or "").strip()
+        if connector.status not in {"Available", "Preparing", "Reserved"}:
+            raise RuntimeError(f"当前状态 {connector.status} 不允许开始交易")
+        tag = (id_tag or connector.id_tag or "").strip()
         if not tag:
             raise ValueError("请先授权 idTag")
         self.config.validate()
-        if not self._connector_compatible():
-            raise RuntimeError(f"充电口标准不匹配：设备 {self.config.connector_standard}，车辆 {self.vehicle.connector_standard}")
-        if not self._voltage_compatible():
+        if not connector.connector_compatible():
+            raise RuntimeError(f"充电口标准不匹配：连接器 {connector.standard}，车辆 {connector.vehicle.connector_standard}")
+        if not connector.voltage_compatible():
             raise RuntimeError("车辆接受电压范围与充电桩输出不兼容")
         response = await self.call(
             "StartTransaction",
             {
-                "connectorId": 1,
+                "connectorId": connector_id,
                 "idTag": tag,
-                "meterStart": round(self.meter_wh),
+                "meterStart": round(connector.meter_wh),
                 "timestamp": utc_now(),
             },
         )
@@ -633,96 +738,109 @@ class OcppSimulator:
             return False
         if response.get("transactionId") is None:
             raise RuntimeError("平台未返回 transactionId")
-        self.transaction_id = int(response["transactionId"])
-        self.id_tag = tag
-        self.soc = self.vehicle.initial_soc
-        self._transaction_meter_start_wh = self.meter_wh
-        self.transaction_started_at = time.monotonic()
-        self._last_meter_tick = self.transaction_started_at
-        await self.set_status("Charging")
+        connector.transaction_id = int(response["transactionId"])
+        connector.id_tag = tag
+        connector.soc = connector.vehicle.initial_soc
+        connector.transaction_meter_start_wh = connector.meter_wh
+        connector.transaction_started_at = time.monotonic()
+        connector.last_meter_tick = connector.transaction_started_at
+        active_count = sum(1 for item in self.connectors if item.status == "Charging")
+        if active_count >= self.config.simultaneous_sessions:
+            connector.queued_at = time.monotonic()
+            await self.set_status("SuspendedEVSE", connector_id=connector_id)
+            await self.log_system(f"枪 {connector_id} 已进入并发队列")
+        else:
+            await self.set_status("Charging", connector_id=connector_id)
         await self._ensure_transaction_tasks()
-        await self.log_system(f"交易已开始：#{self.transaction_id}")
+        await self.log_system(f"枪 {connector_id} 交易已开始：#{connector.transaction_id}")
         await self._emit_state()
         return True
 
-    async def stop_transaction(self, reason: str = "Local") -> bool:
-        if self.transaction_id is None:
+    async def stop_transaction(self, reason: str = "Local", connector_id: int = 1) -> bool:
+        connector = self._connector(connector_id)
+        if connector.transaction_id is None:
             raise RuntimeError("当前没有进行中的交易")
-        transaction_id = self.transaction_id
+        transaction_id = connector.transaction_id
         await self._tick_meter()
         await self.call(
             "StopTransaction",
             {
                 "transactionId": transaction_id,
-                "idTag": self.id_tag,
-                "meterStop": round(self.meter_wh),
+                "idTag": connector.id_tag,
+                "meterStop": round(connector.meter_wh),
                 "timestamp": utc_now(),
                 "reason": reason,
             },
         )
-        await self._cancel_task(self._meter_task)
-        await self._cancel_task(self._simulation_task)
-        self._meter_task = None
-        self._simulation_task = None
-        self.transaction_id = None
-        self.pre_fault_status = None
-        await self.set_status("Finishing")
+        connector.transaction_id = None
+        connector.pre_fault_status = None
+        connector.allocated_power_kw = 0.0
+        await self.set_status("Finishing", connector_id=connector_id)
         await asyncio.sleep(0.8)
-        next_status = self._pending_availability or "Available"
-        self._pending_availability = None
-        self.id_tag = None
-        self.transaction_started_at = None
-        self._last_meter_tick = None
-        await self.set_status(next_status)
+        next_status = connector.pending_availability or "Available"
+        connector.pending_availability = None
+        connector.id_tag = None
+        connector.transaction_started_at = None
+        connector.last_meter_tick = None
+        connector.queued_at = None
+        await self.set_status(next_status, connector_id=connector_id)
         if next_status == "Available":
             await asyncio.sleep(0.15)
-            await self.set_status("Preparing")
-        await self.log_system(f"交易已结束：#{transaction_id}")
+            await self.set_status("Preparing", connector_id=connector_id)
+        await self._promote_queued()
+        if not any(item.transaction_id is not None for item in self.connectors):
+            await self._cancel_task(self._meter_task)
+            await self._cancel_task(self._simulation_task)
+            self._meter_task = None
+            self._simulation_task = None
+        await self.log_system(f"枪 {connector_id} 交易已结束：#{transaction_id}")
         await self._emit_state()
         return True
 
-    async def quick_start(self, id_tag: str) -> bool:
+    async def quick_start(self, id_tag: str, connector_id: int = 1) -> bool:
         if not await self.boot():
             return False
-        if not await self.authorize(id_tag):
+        if not await self.authorize(id_tag, connector_id):
             return False
-        return await self.start_transaction(id_tag)
+        return await self.start_transaction(id_tag, connector_id)
 
-    async def send_status(self, status: str, error_code: str = "NoError") -> dict[str, Any]:
+    async def send_status(self, status: str, error_code: str = "NoError", connector_id: int = 1) -> dict[str, Any]:
         return await self.call(
             "StatusNotification",
-            {"connectorId": 1, "errorCode": error_code, "status": status, "timestamp": utc_now()},
+            {"connectorId": connector_id, "errorCode": error_code, "status": status, "timestamp": utc_now()},
         )
 
-    async def set_status(self, status: str, error_code: str = "NoError") -> None:
+    async def set_status(self, status: str, error_code: str = "NoError", connector_id: int = 1) -> None:
+        connector = self._connector(connector_id)
         valid = {
             "Available", "Preparing", "Charging", "SuspendedEV", "SuspendedEVSE",
             "Finishing", "Reserved", "Unavailable", "Faulted",
         }
         if status not in valid:
             raise ValueError(f"不支持的连接器状态：{status}")
-        if self.transaction_id is not None and status in {"Available", "Preparing", "Reserved", "Unavailable"}:
+        if connector.transaction_id is not None and status in {"Available", "Preparing", "Reserved", "Unavailable"}:
             raise RuntimeError("交易进行中不能切换到该状态")
-        self.connector_status = status
-        self.error_code = error_code
+        connector.status = status
+        connector.error_code = error_code
         await self._emit_state()
         if self.connected:
-            await self.send_status(status, error_code)
+            await self.send_status(status, error_code, connector_id)
 
-    async def toggle_fault(self, error_code: str) -> None:
-        if self.connector_status == "Faulted":
-            restored = self.pre_fault_status or ("SuspendedEVSE" if self.transaction_id is not None else "Available")
-            self.pre_fault_status = None
-            await self.set_status(restored, "NoError")
-            await self.log_system(f"故障已恢复，状态返回 {restored}")
+    async def toggle_fault(self, error_code: str, connector_id: int = 1) -> None:
+        connector = self._connector(connector_id)
+        if connector.status == "Faulted":
+            restored = connector.pre_fault_status or ("SuspendedEVSE" if connector.transaction_id is not None else "Available")
+            connector.pre_fault_status = None
+            await self.set_status(restored, "NoError", connector_id)
+            await self.log_system(f"枪 {connector_id} 故障已恢复，状态返回 {restored}")
         else:
-            self.pre_fault_status = self.connector_status
-            self.connector_status = "Faulted"
-            self.error_code = error_code
+            connector.pre_fault_status = connector.status
+            connector.status = "Faulted"
+            connector.error_code = error_code
             await self._emit_state()
             if self.connected:
-                await self.send_status("Faulted", error_code)
-            await self.log_system(f"已触发故障 {error_code}")
+                await self.send_status("Faulted", error_code, connector_id)
+            await self.log_system(f"枪 {connector_id} 已触发故障 {error_code}")
 
     async def custom_call(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not action.strip():
@@ -731,62 +849,111 @@ class OcppSimulator:
 
     async def _ensure_transaction_tasks(self) -> None:
         if self._simulation_task is None or self._simulation_task.done():
-            self._last_meter_tick = time.monotonic()
+            now = time.monotonic()
+            for connector in self.connectors:
+                if connector.transaction_id is not None:
+                    connector.last_meter_tick = now
             self._simulation_task = asyncio.create_task(self._simulation_loop(), name="ocpp-simulation")
         if self._meter_task is None or self._meter_task.done():
             self._meter_task = asyncio.create_task(self._meter_loop(), name="ocpp-meter")
 
     async def _simulation_loop(self) -> None:
-        while self.transaction_id is not None:
+        while any(connector.transaction_id is not None for connector in self.connectors):
             await asyncio.sleep(1)
             await self._tick_meter()
 
+    def _allocate_power(self) -> dict[Connector, float]:
+        active = [connector for connector in self.connectors if connector.status == "Charging"]
+        if not active:
+            return {}
+        if self.config.power_distribution in {"equal", "independent"}:
+            cap = self.config.power_kw / self.config.connector_count
+            return {connector: cap for connector in active}
+        demand = {connector: connector.power_demand_kw() for connector in active}
+        result = {connector: 0.0 for connector in active}
+        pending = set(active)
+        remaining = float(self.config.power_kw)
+        while pending and remaining > 1e-6:
+            share = remaining / len(pending)
+            satisfied = [connector for connector in pending if demand[connector] - result[connector] <= share + 1e-9]
+            if not satisfied:
+                for connector in pending:
+                    result[connector] += share
+                break
+            for connector in satisfied:
+                grant = max(0.0, demand[connector] - result[connector])
+                result[connector] += grant
+                remaining -= grant
+                pending.remove(connector)
+        return result
+
+    async def _promote_queued(self) -> None:
+        available = self.config.simultaneous_sessions - sum(1 for connector in self.connectors if connector.status == "Charging")
+        queued = sorted(
+            (connector for connector in self.connectors if connector.status == "SuspendedEVSE" and connector.queued_at is not None),
+            key=lambda connector: connector.queued_at or 0,
+        )
+        for connector in queued[:max(0, available)]:
+            connector.queued_at = None
+            await self.set_status("Charging", connector_id=connector.connector_id)
+            await self.log_system(f"枪 {connector.connector_id} 已退出并发队列并开始充电")
+
     async def _tick_meter(self) -> None:
         now = time.monotonic()
-        if self._last_meter_tick is None:
-            self._last_meter_tick = now
-            return
-        elapsed_hours = max(0.0, now - self._last_meter_tick) / 3600
-        if self.connector_status == "Charging":
-            actual_power_kw, _, _ = self.electrical_output()
-            self.meter_wh += elapsed_hours * actual_power_kw * 1000
-            transaction_energy_wh = max(0.0, self.meter_wh - self._transaction_meter_start_wh)
-            gained = transaction_energy_wh / 1000 * self.vehicle.efficiency / self.vehicle.battery_capacity_kwh * 100
-            self.soc = min(self.vehicle.target_soc, self.vehicle.initial_soc + gained)
-        self._last_meter_tick = now
-        if self.soc >= self.vehicle.target_soc and self.connector_status == "Charging":
-            await self.set_status("SuspendedEV")
-            await self.log_system(f"SOC 已达到目标 {self.soc:.0f}%")
+        await self._promote_queued()
+        allocation = self._allocate_power()
+        for connector in self.connectors:
+            connector.allocated_power_kw = allocation.get(connector, 0.0)
+            if connector.transaction_id is None:
+                continue
+            if connector.last_meter_tick is None:
+                connector.last_meter_tick = now
+                continue
+            elapsed_hours = max(0.0, now - connector.last_meter_tick) / 3600.0
+            if connector.status == "Charging":
+                actual_power_kw, _, _ = connector.electrical_output(connector.allocated_power_kw)
+                connector.meter_wh += elapsed_hours * actual_power_kw * 1000.0
+                energy_wh = max(0.0, connector.meter_wh - connector.transaction_meter_start_wh)
+                gained = energy_wh / 1000.0 * connector.vehicle.efficiency / connector.vehicle.battery_capacity_kwh * 100.0
+                connector.soc = min(connector.vehicle.target_soc, connector.vehicle.initial_soc + gained)
+            connector.last_meter_tick = now
+            if connector.soc >= connector.vehicle.target_soc and connector.status == "Charging":
+                await self.set_status("SuspendedEV", connector_id=connector.connector_id)
+                await self.log_system(f"枪 {connector.connector_id} SOC 已达到目标 {connector.soc:.0f}%")
         await self._emit_state()
 
     async def _meter_loop(self) -> None:
-        while self.transaction_id is not None:
+        while any(connector.transaction_id is not None for connector in self.connectors):
             if self.connected:
-                try:
-                    await self.send_meter_values()
-                except Exception as exc:
-                    await self.log_system(f"MeterValues 失败：{exc}", error=True)
+                for connector in self.connectors:
+                    if connector.transaction_id is not None:
+                        try:
+                            await self.send_meter_values(connector.connector_id)
+                        except Exception as exc:
+                            await self.log_system(f"枪 {connector.connector_id} MeterValues 失败：{exc}", error=True)
             await asyncio.sleep(self.config.meter_interval)
 
-    async def send_meter_values(self) -> dict[str, Any]:
-        if self.transaction_id is None:
+    async def send_meter_values(self, connector_id: int = 1) -> dict[str, Any]:
+        connector = self._connector(connector_id)
+        if connector.transaction_id is None:
             raise RuntimeError("当前没有进行中的交易")
         return await self.call(
             "MeterValues",
             {
-                "connectorId": 1,
-                "transactionId": self.transaction_id,
-                "meterValue": [{"timestamp": utc_now(), "sampledValue": self._sampled_values()}],
+                "connectorId": connector_id,
+                "transactionId": connector.transaction_id,
+                "meterValue": [{"timestamp": utc_now(), "sampledValue": self._sampled_values(connector_id)}],
             },
         )
 
-    def _sampled_values(self) -> list[dict[str, str]]:
-        actual_power_kw, actual_voltage, current = self.electrical_output()
-        power_w = round(actual_power_kw * 1000 if self.connector_status == "Charging" else 0)
+    def _sampled_values(self, connector_id: int = 1) -> list[dict[str, str]]:
+        connector = self._connector(connector_id)
+        actual_power_kw, actual_voltage, current = connector.electrical_output(connector.allocated_power_kw)
+        power_w = round(actual_power_kw * 1000 if connector.status == "Charging" else 0)
         values: list[dict[str, str]] = [
-            {"value": str(round(self.meter_wh)), "context": "Sample.Periodic", "format": "Raw", "measurand": "Energy.Active.Import.Register", "location": "Outlet", "unit": "Wh"},
+            {"value": str(round(connector.meter_wh)), "context": "Sample.Periodic", "format": "Raw", "measurand": "Energy.Active.Import.Register", "location": "Outlet", "unit": "Wh"},
             {"value": str(power_w), "context": "Sample.Periodic", "format": "Raw", "measurand": "Power.Active.Import", "location": "Outlet", "unit": "W"},
-            {"value": str(round(self.soc)), "context": "Sample.Periodic", "format": "Raw", "measurand": "SoC", "location": "EV", "unit": "Percent"},
+            {"value": str(round(connector.soc)), "context": "Sample.Periodic", "format": "Raw", "measurand": "SoC", "location": "EV", "unit": "Percent"},
         ]
         for phase in range(1, self.config.phase_count + 1):
             voltage = round(actual_voltage + random.uniform(-2, 2), 1)
@@ -801,28 +968,49 @@ class OcppSimulator:
         await self._log("received", "接收", action, payload, message_id)
         try:
             if action == "RemoteStartTransaction":
-                accepted = self.transaction_id is None and self.connector_status in {"Available", "Preparing", "Reserved"}
+                requested_id = payload.get("connectorId")
+                if requested_id is not None:
+                    requested_id = int(requested_id)
+                    candidates = [self.connectors[requested_id - 1]] if 1 <= requested_id <= len(self.connectors) else []
+                else:
+                    candidates = [connector for connector in self.connectors if connector.status in {"Available", "Preparing"}]
+                target = next((connector for connector in candidates if connector.transaction_id is None and connector.status in {"Available", "Preparing", "Reserved"}), None)
+                accepted = target is not None
                 await self._send_result(message_id, {"status": "Accepted" if accepted else "Rejected"})
-                if accepted:
-                    asyncio.create_task(self._remote_start(str(payload.get("idTag") or "REMOTE")))
+                if target is not None:
+                    asyncio.create_task(self._remote_start(str(payload.get("idTag") or "REMOTE"), target.connector_id))
             elif action == "RemoteStopTransaction":
-                accepted = self.transaction_id is not None
+                transaction_id = payload.get("transactionId")
+                target = next((connector for connector in self.connectors if connector.transaction_id == transaction_id), None)
+                accepted = target is not None
                 await self._send_result(message_id, {"status": "Accepted" if accepted else "Rejected"})
-                if accepted:
-                    asyncio.create_task(self.stop_transaction("Remote"))
+                if target is not None:
+                    asyncio.create_task(self.stop_transaction("Remote", target.connector_id))
             elif action == "Reset":
                 await self._send_result(message_id, {"status": "Accepted"})
                 asyncio.create_task(self._soft_reset(str(payload.get("type") or "Soft")))
             elif action == "UnlockConnector":
-                await self._send_result(message_id, {"status": "Unlocked"})
+                target_id = int(payload.get("connectorId") or 0)
+                await self._send_result(message_id, {"status": "Unlocked" if 1 <= target_id <= len(self.connectors) else "UnlockFailed"})
             elif action == "ChangeAvailability":
                 target = "Unavailable" if payload.get("type") == "Inoperative" else "Available"
-                if self.transaction_id is not None:
-                    self._pending_availability = target
+                requested_id = int(payload.get("connectorId") or 0)
+                if not 0 <= requested_id <= len(self.connectors):
+                    await self._send_result(message_id, {"status": "Rejected"})
+                    return
+                targets = self.connectors if requested_id == 0 else [self._connector(requested_id)]
+                scheduled = any(connector.transaction_id is not None for connector in targets)
+                if scheduled:
+                    for connector in targets:
+                        if connector.transaction_id is not None:
+                            connector.pending_availability = target
+                        else:
+                            await self.set_status(target, connector_id=connector.connector_id)
                     await self._send_result(message_id, {"status": "Scheduled"})
                 else:
                     await self._send_result(message_id, {"status": "Accepted"})
-                    await self.set_status(target)
+                    for connector in targets:
+                        await self.set_status(target, connector_id=connector.connector_id)
             elif action == "GetConfiguration":
                 await self._send_result(message_id, self._configuration_response(payload.get("key")))
             elif action == "ChangeConfiguration":
@@ -830,10 +1018,16 @@ class OcppSimulator:
                 await self._send_result(message_id, {"status": status})
             elif action == "TriggerMessage":
                 requested = str(payload.get("requestedMessage") or "")
-                accepted = requested in {"Heartbeat", "StatusNotification"} or (requested == "MeterValues" and self.transaction_id is not None)
+                target_id = payload.get("connectorId")
+                parsed_target = int(target_id) if target_id is not None else None
+                target = self._connector(parsed_target) if parsed_target is not None and 1 <= parsed_target <= len(self.connectors) else None
+                valid_target = target_id is None or target is not None
+                accepted = valid_target and (requested in {"Heartbeat", "StatusNotification"} or (
+                    requested == "MeterValues" and (target.transaction_id is not None if target else any(c.transaction_id is not None for c in self.connectors))
+                ))
                 await self._send_result(message_id, {"status": "Accepted" if accepted else "Rejected"})
                 if accepted:
-                    asyncio.create_task(self._trigger_message(requested))
+                    asyncio.create_task(self._trigger_message(requested, target.connector_id if target else None))
             elif action == "DataTransfer":
                 await self._send_result(message_id, {"status": "Accepted"})
             else:
@@ -841,10 +1035,10 @@ class OcppSimulator:
         except Exception as exc:
             await self.log_system(f"处理 {action} 失败：{exc}", error=True)
 
-    async def _remote_start(self, id_tag: str) -> None:
+    async def _remote_start(self, id_tag: str, connector_id: int = 1) -> None:
         try:
-            if await self.authorize(id_tag):
-                await self.start_transaction(id_tag)
+            if await self.authorize(id_tag, connector_id):
+                await self.start_transaction(id_tag, connector_id)
         except Exception as exc:
             await self.log_system(f"远程启动失败：{exc}", error=True)
 
@@ -880,15 +1074,20 @@ class OcppSimulator:
             return "Accepted"
         return "NotSupported"
 
-    async def _trigger_message(self, requested: str) -> None:
+    async def _trigger_message(self, requested: str, connector_id: int | None = None) -> None:
         await asyncio.sleep(0.2)
         try:
             if requested == "Heartbeat":
                 await self.heartbeat()
             elif requested == "StatusNotification":
-                await self.send_status(self.connector_status, self.error_code)
+                targets = [self._connector(connector_id)] if connector_id is not None else self.connectors
+                for connector in targets:
+                    await self.send_status(connector.status, connector.error_code, connector.connector_id)
             elif requested == "MeterValues":
-                await self.send_meter_values()
+                targets = [self._connector(connector_id)] if connector_id is not None else self.connectors
+                for connector in targets:
+                    if connector.transaction_id is not None:
+                        await self.send_meter_values(connector.connector_id)
         except Exception as exc:
             await self.log_system(f"TriggerMessage {requested} 失败：{exc}", error=True)
 

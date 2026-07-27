@@ -29,6 +29,8 @@ class SimulatorManager:
         vehicle = values.get("vehicle")
         if isinstance(vehicle, dict):
             config["vehicle"] = vehicle
+        if isinstance(values.get("connectors"), list):
+            config["connectors"] = values["connectors"]
 
         async def emit_device(event: dict[str, Any]) -> None:
             if self._emit_callback is not None:
@@ -75,7 +77,7 @@ class SimulatorManager:
             raise ValueError("设备 ID 创建后不能修改，请新建设备")
         await simulator.configure(config)
         if isinstance(values.get("vehicle"), dict):
-            await simulator.configure_vehicle(values["vehicle"])
+            await simulator.configure_vehicle(values["vehicle"], int(values.get("connectorId") or 1))
         return simulator.snapshot()
 
     async def remove_device(self, device_id: str) -> None:
@@ -96,6 +98,7 @@ class SimulatorManager:
             raise ValueError("编号宽度必须在 1–12 之间")
         base_config = values.get("config") if isinstance(values.get("config"), dict) else {}
         vehicle = values.get("vehicle") if isinstance(values.get("vehicle"), dict) else {}
+        connectors = values.get("connectors") if isinstance(values.get("connectors"), list) else []
         device_ids = [f"{prefix}{number:0{width}d}" for number in range(start, start + count)]
         conflicts = [device_id for device_id in device_ids if device_id in self._devices]
         if conflicts:
@@ -103,11 +106,11 @@ class SimulatorManager:
             raise ValueError(f"设备已存在：{preview}")
         created: list[dict[str, Any]] = []
         for device_id in device_ids:
-            simulator = self.create_device({"config": {**base_config, "chargePointId": device_id}, "vehicle": vehicle})
+            simulator = self.create_device({"config": {**base_config, "chargePointId": device_id}, "vehicle": vehicle, "connectors": connectors})
             created.append(simulator.snapshot())
         return created
 
-    async def command(self, device_id: str, name: str, payload: dict[str, Any]) -> Any:
+    async def command(self, device_id: str, name: str, payload: dict[str, Any], connector_id: int = 1) -> Any:
         simulator = self.get(device_id)
         if name == "connect":
             await simulator.connect(payload)
@@ -119,30 +122,32 @@ class SimulatorManager:
             await simulator.configure(payload)
             return True
         if name == "configure_vehicle":
-            await simulator.configure_vehicle(payload)
+            await simulator.configure_vehicle(payload, connector_id)
             return True
         if name == "boot":
             return await simulator.boot()
         if name == "heartbeat":
             return await simulator.heartbeat()
-        if name == "status":
-            await simulator.set_status(str(payload.get("status") or "Available"))
+        if name in {"status", "set_status"}:
+            await simulator.set_status(str(payload.get("status") or "Available"), connector_id=connector_id)
             return True
-        if name == "fault":
-            await simulator.toggle_fault(str(payload.get("errorCode") or "OtherError"))
+        if name in {"fault", "toggle_fault"}:
+            await simulator.toggle_fault(str(payload.get("errorCode") or "OtherError"), connector_id)
             return True
         if name == "authorize":
-            return await simulator.authorize(str(payload.get("idTag") or ""))
-        if name in {"start", "quick_start"}:
+            return await simulator.authorize(str(payload.get("idTag") or ""), connector_id)
+        if name in {"start", "start_transaction", "quick_start"}:
             if isinstance(payload.get("config"), dict):
                 await simulator.configure(payload["config"])
             if isinstance(payload.get("vehicle"), dict):
-                await simulator.configure_vehicle(payload["vehicle"])
+                await simulator.configure_vehicle(payload["vehicle"], connector_id)
             tag = str(payload.get("idTag") or "")
-            return await (simulator.quick_start(tag) if name == "quick_start" else simulator.start_transaction(tag))
-        if name == "stop":
-            return await simulator.stop_transaction(str(payload.get("reason") or "Local"))
-        if name == "custom":
+            return await (simulator.quick_start(tag, connector_id) if name == "quick_start" else simulator.start_transaction(tag, connector_id))
+        if name in {"stop", "stop_transaction"}:
+            return await simulator.stop_transaction(str(payload.get("reason") or "Local"), connector_id)
+        if name == "send_meter_values":
+            return await simulator.send_meter_values(connector_id)
+        if name in {"custom", "custom_call"}:
             custom_payload = payload.get("payload")
             if not isinstance(custom_payload, dict):
                 raise ValueError("自定义 Payload 必须是 JSON 对象")
@@ -177,7 +182,8 @@ class SimulatorManager:
                     device_payload = dict(payload)
                     if isinstance(device_payload.get("idTag"), str):
                         device_payload["idTag"] = device_payload["idTag"].replace("{deviceId}", device_id)
-                    result = await self.command(device_id, name, device_payload)
+                    connector_id = int(body.get("connectorId") or device_payload.pop("connectorId", 1))
+                    result = await self.command(device_id, name, device_payload, connector_id)
                     return {"deviceId": device_id, "ok": True, "result": result}
                 except Exception as exc:
                     return {"deviceId": device_id, "ok": False, "error": str(exc)}

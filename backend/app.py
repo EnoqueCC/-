@@ -60,7 +60,7 @@ async def lifespan(_: FastAPI):
     await manager.shutdown()
 
 
-app = FastAPI(title="Python OCPP 1.6 Fleet Simulator", version="3.3.1", lifespan=lifespan)
+app = FastAPI(title="Python OCPP 1.6 Fleet Simulator", version="3.4.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -72,6 +72,14 @@ def bad_request(exc: Exception) -> HTTPException:
 async def index() -> FileResponse:
     return FileResponse(
         STATIC_DIR / "index.html",
+        headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"},
+    )
+
+
+@app.get("/templates", include_in_schema=False)
+async def templates_page() -> FileResponse:
+    return FileResponse(
+        STATIC_DIR / "templates.html",
         headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"},
     )
 
@@ -112,6 +120,16 @@ async def generate_devices(body: dict[str, Any]) -> dict[str, Any]:
 @app.get("/api/templates")
 async def list_templates() -> dict[str, Any]:
     return templates.overview()
+
+
+@app.post("/api/templates/batch/actions")
+async def batch_templates(body: dict[str, Any]) -> dict[str, Any]:
+    try:
+        result = templates.batch(body)
+        await hub.broadcast({"type": "templates_changed", "data": templates.overview()})
+        return result
+    except (ValueError, TypeError) as exc:
+        raise bad_request(exc) from exc
 
 
 @app.post("/api/templates/{kind}")
@@ -182,7 +200,8 @@ async def device_command(device_id: str, body: dict[str, Any]) -> dict[str, Any]
     name = str(body.get("command") or "")
     payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
     try:
-        result = await manager.command(device_id, name, payload)
+        connector_id = int(body.get("connectorId") or payload.pop("connectorId", 1))
+        result = await manager.command(device_id, name, payload, connector_id)
         return {"ok": True, "result": result, "state": manager.get(device_id).snapshot()}
     except (ValueError, RuntimeError, TypeError) as exc:
         simulator = manager.find(device_id)

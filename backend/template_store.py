@@ -56,12 +56,15 @@ class TemplateStore:
                                 continue
                             normalized = dict(item)
                             normalized["data"] = self._normalize(kind, item.get("data", {}))
+                            normalized["category"] = self._label(item.get("category"), self._default_category(kind, normalized["data"]))
+                            normalized["group"] = self._label(item.get("group"), "未分组")
                             self._templates[kind].append(normalized)
                 if int(payload.get("schemaVersion", 1)) < 2:
                     defaults = self._defaults()
                     for kind in self._templates:
                         existing_ids = {item.get("id") for item in self._templates[kind]}
                         self._templates[kind].extend(item for item in defaults[kind] if item["id"] not in existing_ids)
+                if int(payload.get("schemaVersion", 1)) < 3:
                     self._save()
                 return
             except (OSError, json.JSONDecodeError):
@@ -77,6 +80,8 @@ class TemplateStore:
                     "id": "device-dual-dc",
                     "name": "双枪一体式直流桩",
                     "description": "CCS2 · 双枪动态分配 · 360 kW",
+                    "category": "直流充电设备",
+                    "group": "公共快充",
                     "data": self._normalize("device", {"powerKw": 360, "connectorCount": 2, "moduleCount": 12}),
                     "createdAt": created,
                     "updatedAt": created,
@@ -85,6 +90,8 @@ class TemplateStore:
                     "id": "device-split-triple",
                     "name": "三枪分体式充电堆",
                     "description": "GB/T DC · 三枪动态分配 · 720 kW",
+                    "category": "充电堆",
+                    "group": "重卡与场站",
                     "data": self._normalize("device", {"powerKw": 720, "maxCurrentA": 800, "deviceForm": "split", "connectorCount": 3, "connectorStandard": "GB/T DC", "moduleCount": 24}),
                     "createdAt": created,
                     "updatedAt": created,
@@ -93,6 +100,8 @@ class TemplateStore:
                     "id": "device-ac-wallbox",
                     "name": "交流壁挂桩",
                     "description": "Type 2 · 单枪 · 22 kW",
+                    "category": "交流充电设备",
+                    "group": "目的地充电",
                     "data": self._normalize("device", {"powerKw": 22, "maxCurrentA": 32, "voltage": 400, "phaseCount": 3, "deviceForm": "wallbox", "connectorStandard": "Type 2"}),
                     "createdAt": created,
                     "updatedAt": created,
@@ -103,6 +112,8 @@ class TemplateStore:
                     "id": "vehicle-default",
                     "name": "标准测试车辆",
                     "description": "537 kWh · 800 kW · 1000 A",
+                    "category": "测试车辆",
+                    "group": "默认方案",
                     "data": self._normalize("vehicle", {"name": "标准测试车辆"}),
                     "createdAt": created,
                     "updatedAt": created,
@@ -111,6 +122,8 @@ class TemplateStore:
                     "id": "vehicle-gbt-bus",
                     "name": "国标电动巴士",
                     "description": "GB/T DC · 350 kWh · 300 kW",
+                    "category": "商用车",
+                    "group": "巴士",
                     "data": self._normalize("vehicle", {"name": "国标电动巴士", "batteryCapacityKwh": 350, "maxPowerKw": 300, "maxCurrentA": 500, "connectorStandard": "GB/T DC"}),
                     "createdAt": created,
                     "updatedAt": created,
@@ -119,6 +132,8 @@ class TemplateStore:
                     "id": "vehicle-type2",
                     "name": "Type 2 乘用车",
                     "description": "Type 2 · 75 kWh · 11 kW OBC",
+                    "category": "乘用车",
+                    "group": "交流测试",
                     "data": self._normalize("vehicle", {"name": "Type 2 乘用车", "batteryCapacityKwh": 75, "maxPowerKw": 180, "connectorStandard": "Type 2", "onboardChargerKw": 11}),
                     "createdAt": created,
                     "updatedAt": created,
@@ -130,7 +145,7 @@ class TemplateStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(self.path.suffix + ".tmp")
         temporary.write_text(
-            json.dumps({"schemaVersion": 2, **self._templates}, ensure_ascii=False, indent=2),
+            json.dumps({"schemaVersion": 3, **self._templates}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         temporary.replace(self.path)
@@ -154,10 +169,24 @@ class TemplateStore:
         vehicle.update(values)
         return asdict(vehicle)
 
-    def overview(self) -> dict[str, list[dict[str, Any]]]:
+    @staticmethod
+    def _label(value: Any, fallback: str) -> str:
+        result = str(value or "").strip()
+        return result[:60] or fallback
+
+    @staticmethod
+    def _default_category(kind: str, data: dict[str, Any]) -> str:
+        if kind == "vehicle":
+            return "车辆模板"
+        return "交流充电设备" if data.get("connector_standard") in {"GB/T AC", "Type 1", "Type 2"} else "直流充电设备"
+
+    def overview(self) -> dict[str, Any]:
+        records = self._templates["device"] + self._templates["vehicle"]
         return {
             "deviceTemplates": [dict(item) for item in self._templates["device"]],
             "vehicleTemplates": [dict(item) for item in self._templates["vehicle"]],
+            "categories": sorted({str(item.get("category")) for item in records if item.get("category")}),
+            "groups": sorted({str(item.get("group")) for item in records if item.get("group")}),
         }
 
     def get(self, kind: str, template_id: str) -> dict[str, Any]:
@@ -175,11 +204,14 @@ class TemplateStore:
         if any(str(item.get("name", "")).casefold() == name.casefold() for item in self._templates[kind]):
             raise ValueError(f"模板名称“{name}”已存在")
         created = _now()
+        data = self._normalize(kind, body.get("data", {}))
         item = {
             "id": f"{kind}-{uuid.uuid4().hex[:12]}",
             "name": name,
             "description": str(body.get("description") or "").strip(),
-            "data": self._normalize(kind, body.get("data", {})),
+            "category": self._label(body.get("category"), self._default_category(kind, data)),
+            "group": self._label(body.get("group"), "未分组"),
+            "data": data,
             "createdAt": created,
             "updatedAt": created,
         }
@@ -202,6 +234,8 @@ class TemplateStore:
         item.update({
             "name": name,
             "description": str(body.get("description", item.get("description", ""))).strip(),
+            "category": self._label(body.get("category", item.get("category")), self._default_category(kind, item["data"])),
+            "group": self._label(body.get("group", item.get("group")), "未分组"),
             "updatedAt": _now(),
         })
         if "data" in body:
@@ -210,6 +244,48 @@ class TemplateStore:
         self._save()
         return dict(item)
 
+    def batch(self, body: dict[str, Any]) -> dict[str, Any]:
+        refs = body.get("items")
+        if not isinstance(refs, list) or not refs:
+            raise ValueError("请至少选择一个模板")
+        action = str(body.get("action") or "")
+        if action not in {"delete", "organize"}:
+            raise ValueError("批量操作必须是 delete 或 organize")
+        seen: set[tuple[str, str]] = set()
+        results: list[dict[str, Any]] = []
+        changed = False
+        for ref in refs:
+            kind = str(ref.get("kind") or "") if isinstance(ref, dict) else ""
+            template_id = str(ref.get("id") or "") if isinstance(ref, dict) else ""
+            key = (kind, template_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                self._check_kind(kind)
+                item = self.get(kind, template_id)
+                if action == "delete":
+                    self._templates[kind] = [record for record in self._templates[kind] if record.get("id") != template_id]
+                else:
+                    if "category" in body:
+                        item["category"] = self._label(body.get("category"), self._default_category(kind, item["data"]))
+                    if "group" in body:
+                        item["group"] = self._label(body.get("group"), "未分组")
+                    item["updatedAt"] = _now()
+                    index = next(index for index, record in enumerate(self._templates[kind]) if record.get("id") == template_id)
+                    self._templates[kind][index] = item
+                changed = True
+                results.append({"kind": kind, "id": template_id, "ok": True})
+            except ValueError as exc:
+                results.append({"kind": kind, "id": template_id, "ok": False, "error": str(exc)})
+        if changed:
+            self._save()
+        return {
+            "total": len(results),
+            "succeeded": sum(1 for item in results if item["ok"]),
+            "failed": sum(1 for item in results if not item["ok"]),
+            "results": results,
+        }
     def delete(self, kind: str, template_id: str) -> None:
         self._check_kind(kind)
         before = len(self._templates[kind])

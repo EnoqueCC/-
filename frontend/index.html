@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>OCPP 设备模拟器</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3.3.1">
+  <link rel="stylesheet" href="/static/styles.css?v=3.4.0">
 </head>
 <body>
   <header class="topbar">
@@ -15,7 +15,7 @@
         <span><b id="totalCount">0</b>设备</span><span><b id="onlineCount">0</b>在线</span>
         <span><b id="chargingCount">0</b>充电</span><span><b id="faultCount">0</b>故障</span>
       </nav>
-      <div class="top-actions"><button id="templatesBtn" class="button quiet">模板库</button><button id="addBtn" class="button primary">＋ 添加设备</button></div>
+      <div class="top-actions"><a href="/templates" class="button quiet templates-link">模板库</a><button id="addBtn" class="button primary">＋ 添加设备</button></div>
     </div>
   </header>
 
@@ -83,7 +83,7 @@
           <label><span>最高输出电压 V</span><input name="voltage" type="number" min="100" max="1500"></label>
           <label><span>相数</span><select name="phaseCount"><option value="1">单相 / DC</option><option value="3">三相</option></select></label>
         </div></section>
-        <section class="form-section"><div class="section-heading"><h3>车辆参数</h3><div><select id="vehicleTemplateSelect" aria-label="车辆模板"></select><button id="applyVehicleTemplateBtn" type="button" class="mini-button">读取</button><button id="saveVehicleTemplateBtn" type="button" class="mini-button">存为模板</button></div></div><label class="full"><span>车辆名称</span><input name="vehicleName"></label><div class="form-grid">
+        <section class="form-section"><div class="section-heading"><h3>车辆参数</h3><div><select id="vehicleTemplateSelect" aria-label="车辆模板"></select><button id="applyVehicleTemplateBtn" type="button" class="mini-button">读取</button><button id="saveVehicleTemplateBtn" type="button" class="mini-button">存为模板</button></div></div><label class="full connector-target-row"><span>配置目标枪</span><select id="vehicleConnectorTarget"></select></label><label class="full"><span>车辆名称</span><input name="vehicleName"></label><div class="form-grid">
           <label><span>车辆充电口标准</span><select name="vehicleConnectorStandard"><option>GB/T DC</option><option>GB/T AC</option><option>CCS1</option><option>CCS2</option><option>CHAdeMO</option><option>Type 1</option><option>Type 2</option><option>NACS</option><option>MCS</option></select></label>
           <label><span>车载充电机功率 kW</span><input name="onboardChargerKw" type="number" min="0" max="1000" step="0.1"></label>
           <label><span>电池容量 kWh</span><input name="batteryCapacityKwh" type="number" min="1" max="2000"></label>
@@ -102,7 +102,7 @@
     <div class="drawer-body" data-drawer-panel="operations">
       <section class="live-metrics"><div><b id="livePower">0.0</b><span>kW</span></div><div><b id="liveVoltage">0</b><span>V</span></div><div><b id="liveCurrent">0</b><span>A</span></div><div><b id="liveSoc">0</b><span>SOC %</span></div></section>
       <section class="form-section"><h3>连接与启动</h3><div class="operation-grid"><button data-command="connect" class="button primary">连接</button><button data-command="disconnect" class="button">断开</button><button data-command="boot" class="button">BootNotification</button><button data-command="heartbeat" class="button">Heartbeat</button></div></section>
-      <section class="form-section"><h3>充电交易</h3><label class="full"><span>idTag</span><input id="operationIdTag" value="DEMO1234"></label><div class="operation-grid"><button data-command="authorize" class="button">Authorize</button><button data-command="quick_start" class="button primary">一键启动</button><button data-command="stop" class="button danger-text">停止交易</button></div></section>
+      <section class="form-section"><h3>充电交易</h3><label class="full connector-target-row"><span>目标枪</span><select id="operationConnectorTarget"></select></label><label class="full"><span>idTag</span><input id="operationIdTag" value="DEMO1234"></label><div class="operation-grid"><button data-command="authorize" class="button">Authorize</button><button data-command="quick_start" class="button primary">一键启动</button><button data-command="stop" class="button danger-text">停止交易</button></div></section>
       <section class="form-section"><h3>状态与故障</h3><label class="full"><span>连接器状态</span><select id="operationStatus"><option>Available</option><option>Preparing</option><option>Charging</option><option>SuspendedEV</option><option>SuspendedEVSE</option><option>Finishing</option><option>Reserved</option><option>Unavailable</option></select></label><div class="operation-grid"><button data-command="status" class="button">发送状态</button><button data-command="fault" class="button danger-text">触发 / 恢复故障</button></div></section>
     </div>
 
@@ -121,10 +121,8 @@
     <label><span>设备数量</span><input name="count" type="number" value="10" min="1" max="1000"></label><label><span>编号宽度</span><input name="width" type="number" value="4" min="1" max="12"></label>
   </div><div class="form-grid template-pickers"><label><span>设备模板</span><select name="deviceTemplateId" data-template-select="device"></select></label><label><span>车辆模板</span><select name="vehicleTemplateId" data-template-select="vehicle"></select></label></div><label class="full"><span>CSMS WebSocket 地址</span><input name="serverUrl" value="ws://iotadmin.evowatt.com.br/ocpp/" required></label></div><footer><button value="cancel" class="button">取消</button><button id="confirmGenerateBtn" value="default" class="button primary">生成设备</button></footer></form></dialog>
 
-  <dialog id="templatesDialog" class="templates-dialog"><header><div><span class="eyebrow">持久化配置</span><h2>模板库</h2></div><button id="closeTemplatesBtn" class="icon-button">×</button></header><div class="dialog-body template-library"><section><div class="library-heading"><h3>设备模板</h3><span id="deviceTemplateCount">0 个</span></div><div id="deviceTemplateList" class="template-list"></div></section><section><div class="library-heading"><h3>车辆模板</h3><span id="vehicleTemplateCount">0 个</span></div><div id="vehicleTemplateList" class="template-list"></div></section></div><footer><span>每类可保存任意数量；可复制后形成新的参数方案</span><button id="doneTemplatesBtn" class="button primary">完成</button></footer></dialog>
-
   <dialog id="saveTemplateDialog"><form method="dialog" id="saveTemplateForm"><header><div><span class="eyebrow">保存当前参数</span><h2 id="saveTemplateTitle">新建设备模板</h2></div><button value="cancel" class="icon-button">×</button></header><div class="dialog-body"><input name="kind" type="hidden"><input name="templateId" type="hidden"><label class="full"><span>模板名称</span><input name="name" maxlength="60" autocomplete="off" required></label><label class="full"><span>备注（可选）</span><input name="description" maxlength="120" autocomplete="off" placeholder="例如：园区 360 kW 快充方案"></label></div><footer><button value="cancel" class="button">取消</button><button value="default" class="button primary">保存模板</button></footer></form></dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=3.3.1" defer></script>
+  <script src="/static/app.js?v=3.4.0" defer></script>
 </body>
 </html>
