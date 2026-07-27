@@ -197,7 +197,15 @@ class TemplateStore:
         raise ValueError(f"模板 {template_id} 不存在")
 
     def create(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
+        item = self._prepare(kind, body)
+        self._templates[kind].append(item)
+        self._save()
+        return dict(item)
+
+    def _prepare(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
         self._check_kind(kind)
+        if not isinstance(body, dict):
+            raise ValueError("模板数据必须是 JSON 对象")
         name = str(body.get("name") or "").strip()
         if not name:
             raise ValueError("模板名称不能为空")
@@ -215,9 +223,70 @@ class TemplateStore:
             "createdAt": created,
             "updatedAt": created,
         }
-        self._templates[kind].append(item)
-        self._save()
-        return dict(item)
+        return item
+
+    def preview_import(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Validate parsed spreadsheet rows without modifying persistent data."""
+        seen = {
+            kind: {str(item.get("name", "")).casefold() for item in self._templates[kind]}
+            for kind in self._templates
+        }
+        results: list[dict[str, Any]] = []
+        for entry in rows:
+            row_number = int(entry.get("row") or 0)
+            body = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+            kind = str(body.get("kind") or "")
+            error = str(entry.get("parseError") or "")
+            try:
+                if error:
+                    raise ValueError(error)
+                self._check_kind(kind)
+                name = str(body.get("name") or "").strip()
+                if name.casefold() in seen[kind]:
+                    raise ValueError(f"模板名称“{name}”已存在")
+                prepared = self._prepare(kind, body)
+                seen[kind].add(name.casefold())
+                results.append({
+                    "row": row_number, "ok": True, "kind": kind, "name": prepared["name"],
+                    "category": prepared["category"], "group": prepared["group"], "payload": body,
+                })
+            except (ValueError, TypeError) as exc:
+                results.append({
+                    "row": row_number, "ok": False, "kind": kind, "name": str(body.get("name") or ""),
+                    "category": str(body.get("category") or ""), "group": str(body.get("group") or ""),
+                    "error": str(exc),
+                })
+        return {
+            "total": len(results),
+            "valid": sum(1 for item in results if item["ok"]),
+            "invalid": sum(1 for item in results if not item["ok"]),
+            "rows": results,
+        }
+
+    def import_many(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        if not isinstance(items, list) or not items:
+            raise ValueError("没有可导入的模板")
+        if len(items) > 500:
+            raise ValueError("一次最多导入 500 行模板")
+        results: list[dict[str, Any]] = []
+        changed = False
+        for index, body in enumerate(items, start=1):
+            kind = str(body.get("kind") or "") if isinstance(body, dict) else ""
+            try:
+                item = self._prepare(kind, body)
+                self._templates[kind].append(item)
+                changed = True
+                results.append({"index": index, "ok": True, "kind": kind, "id": item["id"], "name": item["name"]})
+            except (ValueError, TypeError) as exc:
+                results.append({"index": index, "ok": False, "kind": kind, "error": str(exc)})
+        if changed:
+            self._save()
+        return {
+            "total": len(results),
+            "succeeded": sum(1 for item in results if item["ok"]),
+            "failed": sum(1 for item in results if not item["ok"]),
+            "results": results,
+        }
 
     def update(self, kind: str, template_id: str, body: dict[str, Any]) -> dict[str, Any]:
         item = self.get(kind, template_id)

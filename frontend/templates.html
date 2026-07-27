@@ -5,14 +5,17 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>模板库 · OCPP Simulator</title>
-  <link rel="stylesheet" href="/static/templates.css?v=3.4.0">
+  <link rel="stylesheet" href="/static/templates.css?v=3.6.0">
   <link rel="stylesheet" href="/static/i18n.css?v=3.5.0">
 </head>
 <body>
   <header class="library-topbar">
     <a class="back-link" href="/">← 返回设备</a>
     <div class="library-brand"><span>⚡</span><div><b>OCPP Simulator</b><small>模板资产管理</small></div></div>
-    <button id="newTemplateBtn" class="primary-button">＋ 增加模板</button>
+    <div class="top-actions">
+      <button id="batchCreateBtn" class="quiet-button">批量创建</button>
+      <button id="newTemplateBtn" class="primary-button">＋ 增加模板</button>
+    </div>
   </header>
 
   <main class="library-page">
@@ -87,9 +90,32 @@
     </form>
   </dialog>
 
+  <dialog id="templateImporter" class="import-dialog">
+    <form id="templateImportForm">
+      <header><div><span class="eyebrow">Excel 批量导入</span><h2>批量创建模板</h2></div><button type="button" class="close-button" data-close-import>×</button></header>
+      <div class="editor-body import-body">
+        <div class="import-intro">
+          <div><b>1. 下载模板并填写</b><span>设备与车辆模板可写在同一个工作表中，模板类型和模板名称为必填项。</span></div>
+          <a id="downloadImportTemplate" class="quiet-button download-template" href="/api/templates/import/template" download>下载 Excel 模板</a>
+        </div>
+        <label id="importDropzone" class="import-dropzone">
+          <input id="templateImportFile" type="file" accept=".xlsx,.csv" hidden>
+          <span class="import-icon">⇧</span><b>拖拽 Excel 到这里，或点击选择文件</b>
+          <small>支持 .xlsx、.csv，最多 500 行，文件不超过 5 MB</small>
+        </label>
+        <div id="importFileSummary" class="import-file-summary hidden"></div>
+        <section id="importPreview" class="import-preview hidden">
+          <div class="import-preview-head"><div><h3>导入预览</h3><p id="importPreviewSummary"></p></div><button id="clearImportFile" type="button" class="quiet-button">重新选择</button></div>
+          <div class="import-table-wrap"><table><thead><tr><th>Excel 行</th><th>类型</th><th>模板名称</th><th>类别 / 分组</th><th>校验结果</th></tr></thead><tbody id="importPreviewRows"></tbody></table></div>
+        </section>
+      </div>
+      <footer><button type="button" class="quiet-button" data-close-import>取消</button><button id="confirmImportBtn" class="primary-button" type="submit" disabled>创建有效模板</button></footer>
+    </form>
+  </dialog>
+
   <datalist id="categoryOptions"></datalist><datalist id="groupOptions"></datalist>
   <div id="toast" class="library-toast" role="status" aria-live="polite"></div>
   <script src="/static/i18n.js?v=3.5.0" defer></script>
-  <script src="/static/templates.js?v=3.5.0" defer></script>
+  <script src="/static/templates.js?v=3.6.1" defer></script>
 </body>
 </html>

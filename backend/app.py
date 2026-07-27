@@ -6,11 +6,12 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .simulator_manager import SimulatorManager
+from .template_import import build_import_template, parse_import_file
 from .template_store import TemplateStore
 
 
@@ -120,6 +121,35 @@ async def generate_devices(body: dict[str, Any]) -> dict[str, Any]:
 @app.get("/api/templates")
 async def list_templates() -> dict[str, Any]:
     return templates.overview()
+
+
+@app.get("/api/templates/import/template")
+async def download_template_import_file() -> Response:
+    return Response(
+        content=build_import_template(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=template-batch-import.xlsx"},
+    )
+
+
+@app.post("/api/templates/import/preview")
+async def preview_template_import(request: Request, filename: str = "") -> dict[str, Any]:
+    try:
+        rows = parse_import_file(await request.body(), filename)
+        return templates.preview_import(rows)
+    except (ValueError, TypeError) as exc:
+        raise bad_request(exc) from exc
+
+
+@app.post("/api/templates/import")
+async def import_templates(body: dict[str, Any]) -> dict[str, Any]:
+    try:
+        result = templates.import_many(body.get("items"))
+        if result["succeeded"]:
+            await hub.broadcast({"type": "templates_changed", "data": templates.overview()})
+        return result
+    except (ValueError, TypeError) as exc:
+        raise bad_request(exc) from exc
 
 
 @app.post("/api/templates/batch/actions")

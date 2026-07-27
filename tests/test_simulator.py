@@ -8,6 +8,7 @@ from websockets.asyncio.server import serve
 
 from backend.ocpp_simulator import OcppSimulator, SimulatorConfig
 from backend.simulator_manager import SimulatorManager
+from backend.template_import import HEADERS, _build_xlsx, parse_import_file
 from backend.template_store import TemplateStore
 
 
@@ -248,6 +249,44 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TemplateStoreTests(unittest.TestCase):
+    def test_excel_import_previews_valid_and_invalid_rows_then_creates_valid_templates(self):
+        def excel_row(**values):
+            mapping = {
+                "模板类型*": "kind", "模板名称*": "name", "类别": "category", "分组": "group",
+                "充电口标准": "connector", "设备最大功率(kW)": "device_power", "电池容量(kWh)": "battery",
+            }
+            return [values.get(mapping.get(header, ""), "") for header in HEADERS]
+
+        content = _build_xlsx([("模板批量导入", [
+            HEADERS,
+            excel_row(kind="设备", name="园区 480kW", category="直流充电设备", group="园区", connector="CCS2", device_power=480),
+            excel_row(kind="车辆", name="物流车 120kWh", category="商用车", group="车队", connector="GB/T DC", battery=120),
+            excel_row(kind="unknown", name="错误类型"),
+        ])])
+        rows = parse_import_file(content, "templates.xlsx")
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["payload"]["data"]["powerKw"], 480)
+        self.assertEqual(rows[1]["payload"]["data"]["batteryCapacityKwh"], 120)
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = TemplateStore(Path(directory) / "templates.json")
+            preview = store.preview_import(rows)
+            self.assertEqual(preview["valid"], 2)
+            self.assertEqual(preview["invalid"], 1)
+            imported = store.import_many([item["payload"] for item in preview["rows"] if item["ok"]])
+            self.assertEqual(imported["succeeded"], 2)
+            self.assertEqual(store.get("device", imported["results"][0]["id"])["data"]["power_kw"], 480)
+
+    def test_csv_import_reports_duplicate_names_before_creation(self):
+        content = "模板类型,模板名称,类别,分组\ndevice,重复模板,测试,一组\ndevice,重复模板,测试,二组\n".encode("utf-8")
+        rows = parse_import_file(content, "templates.csv")
+        with tempfile.TemporaryDirectory() as directory:
+            store = TemplateStore(Path(directory) / "templates.json")
+            preview = store.preview_import(rows)
+            self.assertEqual(preview["valid"], 1)
+            self.assertEqual(preview["invalid"], 1)
+            self.assertIn("已存在", preview["rows"][1]["error"])
+
     def test_templates_persist_and_merge_with_explicit_values(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "templates.json"

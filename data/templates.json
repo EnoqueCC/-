@@ -1,5 +1,101 @@
 {
   "schemaVersion": 3,
-  "device": [],
-  "vehicle": []
+  "device": [
+    {
+      "id": "device-63f25dcd173c",
+      "name": "Celeris 120kW",
+      "description": "",
+      "category": "直流充电设备",
+      "group": "未分组",
+      "data": {
+        "server_url": "ws://iotadmin.evowatt.com.br/ocpp/",
+        "append_id": true,
+        "auto_reconnect": true,
+        "vendor": "Evowatt",
+        "model": "Celeris 120kW",
+        "heartbeat_interval": 60,
+        "meter_interval": 10,
+        "power_kw": 120.0,
+        "max_current_a": 250.0,
+        "voltage": 1000.0,
+        "phase_count": 3,
+        "device_form": "integrated",
+        "connector_count": 2,
+        "connector_standard": "CCS2",
+        "power_distribution": "equal",
+        "module_count": 4,
+        "simultaneous_sessions": 2
+      },
+      "createdAt": "2026-07-27T21:53:23Z",
+      "updatedAt": "2026-07-27T21:53:23Z"
+    }
+  ],
+  "vehicle": [
+    {
+      "id": "vehicle-aa2159ba7054",
+      "name": "BYD DOLPHIN",
+      "description": "",
+      "category": "车辆模板",
+      "group": "BYD",
+      "data": {
+        "name": "BYD DOLPHIN",
+        "battery_capacity_kwh": 45.0,
+        "initial_soc": 0.0,
+        "target_soc": 100.0,
+        "max_power_kw": 60.0,
+        "max_current_a": 200.0,
+        "min_voltage_v": 290.0,
+        "max_voltage_v": 400.0,
+        "efficiency": 0.95,
+        "connector_standard": "CCS2",
+        "onboard_charger_kw": 6.0
+      },
+      "createdAt": "2026-07-27T21:57:57Z",
+      "updatedAt": "2026-07-27T22:01:14Z"
+    },
+    {
+      "id": "vehicle-7303e482aea9",
+      "name": "BYD DOLPHIN MINI GL",
+      "description": "",
+      "category": "车辆模板",
+      "group": "BYD",
+      "data": {
+        "name": "BYD DOLPHIN MINI GL",
+        "battery_capacity_kwh": 30.0,
+        "initial_soc": 0.0,
+        "target_soc": 100.0,
+        "max_power_kw": 30.0,
+        "max_current_a": 200.0,
+        "min_voltage_v": 290.0,
+        "max_voltage_v": 400.0,
+        "efficiency": 0.95,
+        "connector_standard": "CCS2",
+        "onboard_charger_kw": 6.0
+      },
+      "createdAt": "2026-07-27T22:00:07Z",
+      "updatedAt": "2026-07-27T22:01:09Z"
+    },
+    {
+      "id": "vehicle-55b53170bb18",
+      "name": "BYD DOLPHIN MINI GS",
+      "description": "",
+      "category": "车辆模板",
+      "group": "BYD",
+      "data": {
+        "name": "BYD DOLPHIN MINI GS",
+        "battery_capacity_kwh": 39.0,
+        "initial_soc": 0.0,
+        "target_soc": 100.0,
+        "max_power_kw": 40.0,
+        "max_current_a": 200.0,
+        "min_voltage_v": 290.0,
+        "max_voltage_v": 400.0,
+        "efficiency": 0.95,
+        "connector_standard": "CCS2",
+        "onboard_charger_kw": 6.0
+      },
+      "createdAt": "2026-07-27T22:01:17Z",
+      "updatedAt": "2026-07-27T22:01:33Z"
+    }
+  ]
 }
