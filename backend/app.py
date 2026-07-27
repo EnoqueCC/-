@@ -60,7 +60,7 @@ async def lifespan(_: FastAPI):
     await manager.shutdown()
 
 
-app = FastAPI(title="Python OCPP 1.6 Fleet Simulator", version="3.2.1", lifespan=lifespan)
+app = FastAPI(title="Python OCPP 1.6 Fleet Simulator", version="3.3.1", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 

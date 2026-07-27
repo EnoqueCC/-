@@ -245,6 +245,17 @@ class OcppSimulator:
         if self.transaction_started_at is not None:
             duration = max(0, int(time.monotonic() - self.transaction_started_at))
         actual_power, actual_voltage, actual_current = self.electrical_output()
+        connectors = []
+        for connector_id in range(1, self.config.connector_count + 1):
+            is_primary = connector_id == 1
+            connectors.append({
+                "connectorId": connector_id,
+                "status": self.connector_status if is_primary else ("Available" if self.connected else "Unavailable"),
+                "transactionId": self.transaction_id if is_primary else None,
+                "powerKw": round(actual_power if is_primary and self.connector_status == "Charging" else 0, 1),
+                "soc": round(self.soc, 1) if is_primary else None,
+                "operational": is_primary,
+            })
         return {
             "deviceId": self.config.charge_point_id,
             "connection": self.connection_state,
@@ -262,6 +273,7 @@ class OcppSimulator:
             "reconnectAttempt": self._reconnect_attempt,
             "config": asdict(self.config),
             "vehicle": asdict(self.vehicle),
+            "connectors": connectors,
         }
 
     def logs(self) -> list[dict[str, Any]]:

@@ -131,8 +131,25 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
         })
         power, _, _ = simulator.electrical_output()
         self.assertEqual(power, 180)
+        snapshot = simulator.snapshot()
+        self.assertEqual(len(snapshot["connectors"]), 2)
+        self.assertTrue(snapshot["connectors"][0]["operational"])
+        self.assertFalse(snapshot["connectors"][1]["operational"])
         await simulator.configure_vehicle({"connectorStandard": "GB/T DC"})
         self.assertEqual(simulator.electrical_output()[0], 0)
+
+    async def test_new_device_and_vehicle_fields_are_saved(self):
+        manager = SimulatorManager()
+        state = await manager.update_device("teste0617001", {
+            "config": {"deviceForm": "split", "connectorCount": 3, "connectorStandard": "GB/T DC", "powerDistribution": "equal", "moduleCount": 18, "simultaneousSessions": 2},
+            "vehicle": {"connectorStandard": "GB/T DC", "onboardChargerKw": 44},
+        })
+        self.assertEqual(state["config"]["device_form"], "split")
+        self.assertEqual(state["config"]["connector_count"], 3)
+        self.assertEqual(state["config"]["module_count"], 18)
+        self.assertEqual(state["vehicle"]["connector_standard"], "GB/T DC")
+        self.assertEqual(state["vehicle"]["onboard_charger_kw"], 44)
+        await manager.shutdown()
 
     async def test_manager_generates_unique_devices_and_batches_configuration(self):
         manager = SimulatorManager()
@@ -145,6 +162,10 @@ class FleetTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(result["succeeded"], 2)
         self.assertEqual(manager.get("FLEET-007").vehicle.max_current_a, 250)
+        deleted = await manager.batch_command({"deviceIds": ["FLEET-007", "FLEET-008"], "command": "delete"})
+        self.assertEqual(deleted["succeeded"], 2)
+        self.assertIsNone(manager.find("FLEET-007"))
+        self.assertIsNone(manager.find("FLEET-008"))
         await manager.shutdown()
 
 

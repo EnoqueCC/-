@@ -58,6 +58,7 @@ class SimulatorManager:
     def overview(self) -> dict[str, Any]:
         devices = self.snapshots()
         return {
+            "schemaVersion": 2,
             "devices": devices,
             "summary": {
                 "total": len(devices),
@@ -170,6 +171,9 @@ class SimulatorManager:
         async def run(device_id: str) -> dict[str, Any]:
             async with semaphore:
                 try:
+                    if name == "delete":
+                        await self.remove_device(device_id)
+                        return {"deviceId": device_id, "ok": True, "result": True}
                     device_payload = dict(payload)
                     if isinstance(device_payload.get("idTag"), str):
                         device_payload["idTag"] = device_payload["idTag"].replace("{deviceId}", device_id)
