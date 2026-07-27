@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .ocpp_simulator import SimulatorConfig, VehicleProfile
+
+
+DEVICE_FIELDS = (
+    "server_url",
+    "append_id",
+    "auto_reconnect",
+    "vendor",
+    "model",
+    "heartbeat_interval",
+    "meter_interval",
+    "power_kw",
+    "max_current_a",
+    "voltage",
+    "phase_count",
+    "device_form",
+    "connector_count",
+    "connector_standard",
+    "power_distribution",
+    "module_count",
+    "simultaneous_sessions",
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class TemplateStore:
+    """Small persistent template library shared by the API and the web console."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._templates: dict[str, list[dict[str, Any]]] = {"device": [], "vehicle": []}
+        self._load()
+
+    def _load(self) -> None:
+        if self.path.exists():
+            try:
+                payload = json.loads(self.path.read_text(encoding="utf-8"))
+                for kind in self._templates:
+                    records = payload.get(kind, []) if isinstance(payload, dict) else []
+                    if isinstance(records, list):
+                        self._templates[kind] = []
+                        for item in records:
+                            if not isinstance(item, dict):
+                                continue
+                            normalized = dict(item)
+                            normalized["data"] = self._normalize(kind, item.get("data", {}))
+                            self._templates[kind].append(normalized)
+                if int(payload.get("schemaVersion", 1)) < 2:
+                    defaults = self._defaults()
+                    for kind in self._templates:
+                        existing_ids = {item.get("id") for item in self._templates[kind]}
+                        self._templates[kind].extend(item for item in defaults[kind] if item["id"] not in existing_ids)
+                    self._save()
+                return
+            except (OSError, json.JSONDecodeError):
+                pass
+        self._templates = self._defaults()
+        self._save()
+
+    def _defaults(self) -> dict[str, list[dict[str, Any]]]:
+        created = _now()
+        return {
+            "device": [
+                {
+                    "id": "device-dual-dc",
+                    "name": "双枪一体式直流桩",
+                    "description": "CCS2 · 双枪动态分配 · 360 kW",
+                    "data": self._normalize("device", {"powerKw": 360, "connectorCount": 2, "moduleCount": 12}),
+                    "createdAt": created,
+                    "updatedAt": created,
+                },
+                {
+                    "id": "device-split-triple",
+                    "name": "三枪分体式充电堆",
+                    "description": "GB/T DC · 三枪动态分配 · 720 kW",
+                    "data": self._normalize("device", {"powerKw": 720, "maxCurrentA": 800, "deviceForm": "split", "connectorCount": 3, "connectorStandard": "GB/T DC", "moduleCount": 24}),
+                    "createdAt": created,
+                    "updatedAt": created,
+                },
+                {
+                    "id": "device-ac-wallbox",
+                    "name": "交流壁挂桩",
+                    "description": "Type 2 · 单枪 · 22 kW",
+                    "data": self._normalize("device", {"powerKw": 22, "maxCurrentA": 32, "voltage": 400, "phaseCount": 3, "deviceForm": "wallbox", "connectorStandard": "Type 2"}),
+                    "createdAt": created,
+                    "updatedAt": created,
+                }
+            ],
+            "vehicle": [
+                {
+                    "id": "vehicle-default",
+                    "name": "标准测试车辆",
+                    "description": "537 kWh · 800 kW · 1000 A",
+                    "data": self._normalize("vehicle", {"name": "标准测试车辆"}),
+                    "createdAt": created,
+                    "updatedAt": created,
+                },
+                {
+                    "id": "vehicle-gbt-bus",
+                    "name": "国标电动巴士",
+                    "description": "GB/T DC · 350 kWh · 300 kW",
+                    "data": self._normalize("vehicle", {"name": "国标电动巴士", "batteryCapacityKwh": 350, "maxPowerKw": 300, "maxCurrentA": 500, "connectorStandard": "GB/T DC"}),
+                    "createdAt": created,
+                    "updatedAt": created,
+                },
+                {
+                    "id": "vehicle-type2",
+                    "name": "Type 2 乘用车",
+                    "description": "Type 2 · 75 kWh · 11 kW OBC",
+                    "data": self._normalize("vehicle", {"name": "Type 2 乘用车", "batteryCapacityKwh": 75, "maxPowerKw": 180, "connectorStandard": "Type 2", "onboardChargerKw": 11}),
+                    "createdAt": created,
+                    "updatedAt": created,
+                }
+            ],
+        }
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps({"schemaVersion": 2, **self._templates}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        temporary.replace(self.path)
+
+    @staticmethod
+    def _check_kind(kind: str) -> str:
+        if kind not in {"device", "vehicle"}:
+            raise ValueError("模板类型必须是 device 或 vehicle")
+        return kind
+
+    @staticmethod
+    def _normalize(kind: str, values: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(values, dict):
+            raise ValueError("模板参数必须是 JSON 对象")
+        if kind == "device":
+            config = SimulatorConfig()
+            config.update(values)
+            data = asdict(config)
+            return {field: data[field] for field in DEVICE_FIELDS}
+        vehicle = VehicleProfile()
+        vehicle.update(values)
+        return asdict(vehicle)
+
+    def overview(self) -> dict[str, list[dict[str, Any]]]:
+        return {
+            "deviceTemplates": [dict(item) for item in self._templates["device"]],
+            "vehicleTemplates": [dict(item) for item in self._templates["vehicle"]],
+        }
+
+    def get(self, kind: str, template_id: str) -> dict[str, Any]:
+        self._check_kind(kind)
+        for item in self._templates[kind]:
+            if item.get("id") == template_id:
+                return dict(item)
+        raise ValueError(f"模板 {template_id} 不存在")
+
+    def create(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
+        self._check_kind(kind)
+        name = str(body.get("name") or "").strip()
+        if not name:
+            raise ValueError("模板名称不能为空")
+        if any(str(item.get("name", "")).casefold() == name.casefold() for item in self._templates[kind]):
+            raise ValueError(f"模板名称“{name}”已存在")
+        created = _now()
+        item = {
+            "id": f"{kind}-{uuid.uuid4().hex[:12]}",
+            "name": name,
+            "description": str(body.get("description") or "").strip(),
+            "data": self._normalize(kind, body.get("data", {})),
+            "createdAt": created,
+            "updatedAt": created,
+        }
+        self._templates[kind].append(item)
+        self._save()
+        return dict(item)
+
+    def update(self, kind: str, template_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        item = self.get(kind, template_id)
+        records = self._templates[kind]
+        index = next(index for index, record in enumerate(records) if record.get("id") == template_id)
+        name = str(body.get("name", item["name"])).strip()
+        if not name:
+            raise ValueError("模板名称不能为空")
+        if any(
+            record.get("id") != template_id and str(record.get("name", "")).casefold() == name.casefold()
+            for record in records
+        ):
+            raise ValueError(f"模板名称“{name}”已存在")
+        item.update({
+            "name": name,
+            "description": str(body.get("description", item.get("description", ""))).strip(),
+            "updatedAt": _now(),
+        })
+        if "data" in body:
+            item["data"] = self._normalize(kind, body["data"])
+        records[index] = item
+        self._save()
+        return dict(item)
+
+    def delete(self, kind: str, template_id: str) -> None:
+        self._check_kind(kind)
+        before = len(self._templates[kind])
+        self._templates[kind] = [item for item in self._templates[kind] if item.get("id") != template_id]
+        if len(self._templates[kind]) == before:
+            raise ValueError(f"模板 {template_id} 不存在")
+        self._save()
+
+    def resolve(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Merge referenced templates beneath explicit creation parameters."""
+        device_template_id = str(body.get("deviceTemplateId") or "")
+        vehicle_template_id = str(body.get("vehicleTemplateId") or "")
+        explicit_config = body.get("config") if isinstance(body.get("config"), dict) else {
+            key: value
+            for key, value in body.items()
+            if key not in {"deviceTemplateId", "vehicleTemplateId", "vehicle"}
+        }
+        explicit_vehicle = body.get("vehicle") if isinstance(body.get("vehicle"), dict) else {}
+        config = dict(self.get("device", device_template_id)["data"]) if device_template_id else {}
+        vehicle = dict(self.get("vehicle", vehicle_template_id)["data"]) if vehicle_template_id else {}
+        config.update(explicit_config)
+        vehicle.update(explicit_vehicle)
+        return {"config": config, "vehicle": vehicle}
