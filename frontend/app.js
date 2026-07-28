@@ -78,7 +78,7 @@ function render(){
   $("#totalCount").textContent=all.length;$("#onlineCount").textContent=all.filter(item=>item.connected).length;
   $("#chargingCount").textContent=all.filter(item=>item.connectorStatus==="Charging").length;$("#faultCount").textContent=all.filter(item=>item.connectorStatus==="Faulted").length;
   $("#resultCount").textContent=`${items.length} 台设备`;$("#emptyState").classList.toggle("hidden",items.length>0);
-  $("#deviceGrid").innerHTML=items.map(cardTemplate).join("");
+  $("#deviceGrid").innerHTML=items.length?`<div class="fleet-head" aria-hidden="true"><span>设备</span><span>枪口运行状态</span><span>设备汇总</span><span>操作</span></div>${items.map(fleetRowTemplate).join("")}`:"";
   $("#selectedCount").textContent=selected.size;$("#batchBar").classList.toggle("visible",selected.size>0);$("#deselectVisibleBtn").disabled=!visibleIds.some(id=>selected.has(id));i18n.localize(document);
 }
 
@@ -109,8 +109,39 @@ function cardTemplate(device){
   </article>`;
 }
 
+function fleetRowTemplate(device){
+  const stateClass=statusClass(device);
+  const connectedText=device.connection==="reconnecting"?"重连中":device.connection==="connecting"?"连接中":device.connected?"在线":"离线";
+  const stateText=device.connectorStatus==="Faulted"?"故障":connectedText;
+  const config=device.config||{},formLabel={integrated:"一体式",split:"分体式",wallbox:"壁挂式",mobile:"移动式"}[config.device_form]||"一体式";
+  const connectorCount=Number(config.connector_count||1);
+  const connectors=device.connectors||Array.from({length:connectorCount},(_,index)=>({connectorId:index+1,status:index?device.connected?"Available":"Unavailable":device.connectorStatus,transactionId:index?null:device.transactionId,powerKw:index?0:device.powerKw,voltageV:index?0:device.voltageV,currentA:index?0:device.currentA,soc:index?null:device.soc,durationSeconds:index?0:device.durationSeconds}));
+  const hasTransaction=connectors.some(item=>item.transactionId!==null&&item.transactionId!==undefined);
+  const primaryCommand=hasTransaction?"stop":device.connected?"quick_start":"connect";
+  const primaryLabel=hasTransaction?"停止":device.connected?"启动":"连接";
+  const chargingCount=connectors.filter(item=>item.status==="Charging").length;
+  const connectorRows=connectors.map(connector=>{
+    const charging=connector.status==="Charging",faulted=connector.status==="Faulted",soc=Math.max(0,Math.min(100,Number(connector.soc)||0));
+    const transaction=connector.transactionId==null?"无交易":`#${connector.transactionId} · ${formatDuration(connector.durationSeconds)}`;
+    return `<div class="connector-line ${charging?"charging":""} ${faulted?"faulted":""}">
+      <div class="connector-identity"><span class="connector-dot"></span><strong>枪 ${connector.connectorId}</strong><span>${esc(statusLabel[connector.status]||connector.status)}</span></div>
+      <div class="connector-reading"><b>${Number(connector.powerKw||0).toFixed(1)}</b><span>kW</span></div>
+      <div class="connector-reading"><b>${Number(connector.voltageV||0).toFixed(0)}</b><span>V</span></div>
+      <div class="connector-reading"><b>${Number(connector.currentA||0).toFixed(1)}</b><span>A</span></div>
+      <div class="connector-soc"><div><span>SOC</span><b>${connector.soc==null?"—":`${Math.round(soc)}%`}</b></div><div class="soc-track"><div class="soc-fill" style="width:${soc}%"></div></div></div>
+      <span class="connector-transaction">${esc(transaction)}</span>
+    </div>`;
+  }).join("");
+  return `<article class="device-row ${selected.has(device.deviceId)?"selected":""}" data-device-id="${esc(device.deviceId)}">
+    <div class="device-cell"><div class="device-title"><input class="card-check" type="checkbox" aria-label="选择 ${esc(device.deviceId)}" ${selected.has(device.deviceId)?"checked":""}><div><h3>${esc(device.deviceId)}</h3><span class="status-dot ${stateClass}">${stateText}</span></div></div><p>${formLabel} · ${connectorCount} 枪 · ${esc(config.connector_standard||"—")}</p></div>
+    <div class="connector-lines">${connectorRows}</div>
+    <div class="station-total"><div><b>${chargingCount}<small> / ${connectorCount}</small></b><span>充电中</span></div><div><b>${Number(device.powerKw||0).toFixed(1)}</b><span>总功率 kW</span></div><div><b>${Number(device.energyKwh||0).toFixed(3)}</b><span>电量 kWh</span></div></div>
+    <div class="row-actions"><button data-card-command="details">详情</button><button class="primary" data-card-command="${primaryCommand}">${primaryLabel}</button></div>
+  </article>`;
+}
+
 $("#deviceGrid").addEventListener("click",async event=>{
-  const card=event.target.closest(".device-card");if(!card)return;const id=card.dataset.deviceId;
+  const card=event.target.closest(".device-row");if(!card)return;const id=card.dataset.deviceId;
   if(event.target.classList.contains("card-check")){event.target.checked?selected.add(id):selected.delete(id);render();return;}
   const action=event.target.closest("[data-card-command]");
   if(action){
